@@ -54,6 +54,7 @@ NS_HEADERS = {
 def ns_get(url, timeout=30):
     return requests.get(url, headers=NS_HEADERS, timeout=timeout)
 
+# ---------- ВК ----------
 def get_target_peer_id():
     if os.path.exists(CHAT_FILE):
         try:
@@ -82,6 +83,7 @@ def save_seen(seen_set):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(list(seen_set), f, ensure_ascii=False)
 
+# ---------- ТГ ----------
 def get_tg_chat_id():
     if os.path.exists(TG_CHAT_FILE):
         try:
@@ -132,6 +134,7 @@ def tg_send_file(file_bytes, filename, caption=None, chat_id=None):
         print(f"⚠️ Ошибка отправки файла в ТГ: {e}", flush=True)
         return None
 
+# ---------- Общие функции ----------
 def extract_class_10_from_docx(file_bytes):
     doc = Document(BytesIO(file_bytes))
     results = []
@@ -510,6 +513,7 @@ def scheduler_loop():
 
         time.sleep(30)
 
+# ---------- ВК-команды ----------
 def listen_vk_commands():
     group_id = vk.groups.getById()[0]["id"]
     longpoll = VkBotLongPoll(vk_session, group_id)
@@ -537,7 +541,7 @@ def listen_vk_commands():
                     None
                 )
                 if target_ann:
-                    process_and_send_ann(target_ann, peer_id, prefix="📋", to_tg=True)
+                    process_and_send_ann(target_ann, peer_id, prefix="📋", to_tg=False)
                 else:
                     send_vk_message(peer_id, "📭 Замен не найдено.")
             except Exception as e:
@@ -547,7 +551,7 @@ def listen_vk_commands():
             send_vk_message(peer_id, "⏳ Получаю домашнее задание на завтра из дневника...")
             try:
                 tomorrow = datetime.now(MSK_TZ) + timedelta(days=1)
-                fetch_and_send_homework(peer_id, tomorrow, to_tg=True)
+                fetch_and_send_homework(peer_id, tomorrow, to_tg=False)
             except Exception as e:
                 send_vk_message(peer_id, f"❌ Ошибка получения ДЗ: {e}")
 
@@ -555,7 +559,7 @@ def listen_vk_commands():
             send_vk_message(peer_id, "⏳ Получаю домашнее задание на сегодня...")
             try:
                 today = datetime.now(MSK_TZ)
-                fetch_and_send_homework(peer_id, today, to_tg=True)
+                fetch_and_send_homework(peer_id, today, to_tg=False)
             except Exception as e:
                 send_vk_message(peer_id, f"❌ Ошибка получения ДЗ: {e}")
 
@@ -567,7 +571,7 @@ def listen_vk_commands():
             else:
                 send_vk_message(peer_id, f"⏳ Получаю ДЗ на {dt.strftime('%d.%m.%Y')}...")
                 try:
-                    fetch_and_send_homework(peer_id, dt, to_tg=True)
+                    fetch_and_send_homework(peer_id, dt, to_tg=False)
                 except Exception as e:
                     send_vk_message(peer_id, f"❌ Ошибка получения ДЗ: {e}")
 
@@ -615,6 +619,7 @@ def listen_vk_commands():
             )
             send_vk_message(peer_id, help_text)
 
+# ---------- ТГ-команды ----------
 def listen_tg_commands():
     if not TG_API:
         return
