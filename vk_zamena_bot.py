@@ -40,8 +40,8 @@ LAST_CHECK_STR = "ещё не было"
 
 MSK_TZ = ZoneInfo("Europe/Moscow")
 PIN_FILE = os.path.join(DATA_DIR, "pinned_announcement.txt")
-AUTO_DZ_TIME = (17, 0)
-AUTO_UNPIN_TIME = (9, 0)
+AUTO_DZ_TIME = (17, 0)   # 17:00 МСК — отправка ДЗ на завтра
+AUTO_UNPIN_TIME = (9, 0) # 09:00 МСК — открепление замены
 
 vk_session = vk_api.VkApi(token=VK_TOKEN)
 vk = vk_session.get_api()
@@ -205,6 +205,7 @@ def clear_pinned_info():
             pass
 
 def send_and_pin_vk_message(peer_id, text, attachments=None):
+    """Отправляет сообщение и закрепляет его. Возвращает message_id."""
     resp = vk.messages.send(
         peer_id=peer_id,
         message=text[:4000],
@@ -437,6 +438,7 @@ def fetch_and_send_homework(peer_id, target_date, to_tg=True):
             tg_send_file(fbytes, fname)
 
 def parse_date_arg(text):
+    """Понимает 17.11.27, 17.11.2027, 17-11-27, 17.11"""
     s = text.strip().replace("-", ".").replace("/", ".")
     parts = s.split(".")
     try:
@@ -476,6 +478,7 @@ def scheduler_loop():
             now = datetime.now(MSK_TZ)
             today = now.strftime("%Y-%m-%d")
 
+            # 09:00 МСК — открепляем вчерашнюю замену
             if now.hour == AUTO_UNPIN_TIME[0] and now.minute == AUTO_UNPIN_TIME[1] and last_unpin_date != today:
                 info = load_pinned_info()
                 if info:
@@ -487,6 +490,7 @@ def scheduler_loop():
                     clear_pinned_info()
                 last_unpin_date = today
 
+            # 17:00 МСК — отправляем ДЗ на следующий день
             if now.hour == AUTO_DZ_TIME[0] and now.minute == AUTO_DZ_TIME[1] and last_dz_date != today:
                 target_peer = get_target_peer_id()
                 try:
