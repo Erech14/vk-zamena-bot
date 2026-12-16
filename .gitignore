@@ -1,0 +1,5 @@
+.env
+*.log
+seen_announcements.json
+target_chat.txt
+__pycache__/

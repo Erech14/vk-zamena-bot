@@ -1,3 +1,4 @@
+#ммпорт зависимостей
 import time
 import json
 import os
@@ -22,7 +23,7 @@ DEFAULT_PEER_ID = 2000000001
 DATA_DIR = os.getenv("DATA_DIR", "/app/data" if os.path.exists("/app/data") else ".")
 os.makedirs(DATA_DIR, exist_ok=True)
 
-BASE_HOST = "https://giseo." + "rkomi.ru"
+BASE_HOST = "https://giseo.rkomi.ru"
 STATE_FILE = os.path.join(DATA_DIR, "seen_announcements.json")
 CHAT_FILE = os.path.join(DATA_DIR, "target_chat.txt")
 CHECK_INTERVAL = 60
