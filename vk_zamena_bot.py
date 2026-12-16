@@ -1,10 +1,11 @@
-#ммпорт зависимостей
+# импорт зависимостей
 import time
 import json
 import os
 import re
 import threading
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from io import BytesIO
 import requests
 import vk_api
@@ -29,6 +30,11 @@ CHAT_FILE = os.path.join(DATA_DIR, "target_chat.txt")
 CHECK_INTERVAL = 60
 START_TIME = time.time()
 LAST_CHECK_STR = "ещё не было"
+
+MSK_TZ = ZoneInfo("Europe/Moscow")
+PIN_FILE = os.path.join(DATA_DIR, "pinned_announcement.txt")
+AUTO_DZ_TIME = (17, 0)
+AUTO_UNPIN_TIME = (9, 0)
 
 vk_session = vk_api.VkApi(token=VK_TOKEN)
 vk = vk_session.get_api()
@@ -118,7 +124,46 @@ def send_vk_message(peer_id, text, attachments=None):
         random_id=get_random_id()
     )
 
-def process_and_send_ann(ann, peer_id, prefix="🔔"):
+def save_pinned_info(peer_id, cmid):
+    with open(PIN_FILE, "w", encoding="utf-8") as f:
+        json.dump({"peer_id": peer_id, "cmid": cmid, "date": datetime.now(MSK_TZ).strftime("%Y-%m-%d")}, f)
+
+def load_pinned_info():
+    if os.path.exists(PIN_FILE):
+        try:
+            with open(PIN_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return None
+
+def clear_pinned_info():
+    if os.path.exists(PIN_FILE):
+        try:
+            os.remove(PIN_FILE)
+        except Exception:
+            pass
+
+def send_and_pin_vk_message(peer_id, text, attachments=None):
+    resp = vk.messages.send(
+        peer_id=peer_id,
+        message=text[:4000],
+        attachment=",".join(attachments) if attachments else None,
+        random_id=get_random_id()
+    )
+    try:
+        msg_id = resp if isinstance(resp, int) else resp.get("message_id")
+    except Exception:
+        msg_id = None
+
+    if msg_id:
+        try:
+            vk.messages.pin(peer_id=peer_id, message_id=msg_id)
+        except Exception as e:
+            print(f"⚠️ Не удалось закрепить сообщение: {e}", flush=True)
+    return msg_id
+
+def process_and_send_ann(ann, peer_id, prefix="🔔", pin=False):
     title = (ann.get("title") or "Замена уроков").strip()
     author_name = ann.get("author", {}).get("name", "Администрация")
     attachments = ann.get("attachments") or []
@@ -151,7 +196,12 @@ def process_and_send_ann(ann, peer_id, prefix="🔔"):
     else:
         msg_text = f"{prefix} {title}\n👤 {author_name}\n\n✅ Замены {day_phrase} для 10/10а класса нету."
 
-    send_vk_message(peer_id, msg_text)
+    if pin:
+        msg_id = send_and_pin_vk_message(peer_id, msg_text)
+        if msg_id:
+            save_pinned_info(peer_id, msg_id)
+    else:
+        send_vk_message(peer_id, msg_text)
 
 def fetch_sorted_announcements():
     url = f"{BASE_HOST}/api/mobile/announcements?studentId={STUDENT_ID}&lng=ru&appVersion=2.0.6"
@@ -163,7 +213,7 @@ def check_new_announcements(force_notify_peer=None):
     global LAST_CHECK_STR
     seen = load_seen()
     announcements = fetch_sorted_announcements()
-    LAST_CHECK_STR = datetime.now().strftime("%d.%m %H:%M:%S")
+    LAST_CHECK_STR = datetime.now(MSK_TZ).strftime("%d.%m %H:%M:%S")
     target_peer = get_target_peer_id()
 
     if not seen and announcements:
@@ -186,7 +236,7 @@ def check_new_announcements(force_notify_peer=None):
         if any(w in title.lower() for w in ["замен", "расписан"]):
             found_new = True
             print(f"📢 Вышла новая замена: {title} -> отправляю в {target_peer}", flush=True)
-            process_and_send_ann(ann, target_peer, prefix="🚨 Вышла новая замена!")
+            process_and_send_ann(ann, target_peer, prefix="🚨 Вышла новая замена!", pin=True)
 
     if force_notify_peer and not found_new:
         send_vk_message(force_notify_peer, "✅ Новых замен в NetSchool пока нет.")
@@ -220,6 +270,8 @@ def get_assignment_attachments(assignment_id):
 def fetch_and_send_homework(peer_id, target_date):
     date_str = target_date.strftime("%Y-%m-%d")
     display_date = target_date.strftime("%d.%m.%Y")
+    weekdays = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
+    weekday = weekdays[target_date.weekday()]
 
     cm_url = f"{BASE_HOST}/api/mobile/classmeetings?studentIds={STUDENT_ID}&startDate={date_str}&endDate={date_str}&lng=ru&appVersion=2.0.6"
     cm_resp = ns_get(cm_url, timeout=30)
@@ -227,7 +279,7 @@ def fetch_and_send_homework(peer_id, target_date):
     lessons = cm_resp.json()
 
     if not lessons:
-        send_vk_message(peer_id, f"📭 На {display_date} уроков в расписании нет (выходной или каникулы).")
+        send_vk_message(peer_id, f"📭 {weekday}, {display_date}\n\nУроков в расписании нет (выходной или каникулы).")
         return
 
     assignment_ids = []
@@ -248,15 +300,19 @@ def fetch_and_send_homework(peer_id, target_date):
             cm_id = item.get("classmeetingId")
             assignments_by_cm.setdefault(cm_id, []).append(item)
 
-    lines = [f"📚 Домашнее задание на {display_date}:", ""]
+    with_hw = []
+    without_hw = []
     vk_attachments = []
+    att_counter = 0
 
-    for idx, lesson in enumerate(lessons, start=1):
+    for lesson in lessons:
         subj = (lesson.get("subjectName") or "Предмет").strip()
         cm_id = lesson.get("classmeetingId")
         lesson_tasks = assignments_by_cm.get(cm_id, [])
 
         valid_tasks = []
+        lesson_atts = []
+
         for item in lesson_tasks:
             name = (item.get("assignmentName") or "").strip()
             desc = (item.get("description") or "").strip()
@@ -264,27 +320,68 @@ def fetch_and_send_homework(peer_id, target_date):
             aid = item.get("assignmentId")
 
             if name and name.lower() not in ["не задано", "не предусмотрено"]:
-                t_str = name
+                task_lines = [name]
                 if desc and desc != name:
-                    t_str += f" ({desc})"
-                if has_att:
-                    t_str += " 📎"
-                valid_tasks.append(t_str)
+                    task_lines.append(desc)
 
                 if has_att and aid:
-                    for fname, fbytes in get_assignment_attachments(aid):
-                        try:
-                            vk_att = upload_bytes_to_vk(peer_id, fbytes, f"{subj}_{fname}")
-                            vk_attachments.append(vk_att)
-                        except Exception as e:
-                            print(f"⚠️ Ошибка загрузки файла ДЗ в ВК: {e}", flush=True)
+                    files = get_assignment_attachments(aid)
+                    if files:
+                        task_lines.append(f"📎 Файлов: {len(files)}")
+                        for fname, fbytes in files:
+                            try:
+                                att_counter += 1
+                                vk_att = upload_bytes_to_vk(peer_id, fbytes, f"{subj}_{fname}")
+                                vk_attachments.append(vk_att)
+                                lesson_atts.append(att_counter)
+                            except Exception as e:
+                                print(f"⚠️ Ошибка загрузки файла ДЗ в ВК: {e}", flush=True)
+
+                valid_tasks.append("\n   ".join(task_lines))
 
         if valid_tasks:
-            lines.append(f"{idx}. {subj}: {'; '.join(valid_tasks)}")
+            block = f"📘 {subj}\n   " + "\n\n   ".join(valid_tasks)
+            if lesson_atts:
+                block += f"\n   📎 Вложения: {', '.join(f'[{i}]' for i in lesson_atts)}"
+            with_hw.append(block)
         else:
-            lines.append(f"{idx}. {subj}: нету дз")
+            without_hw.append(subj)
 
-    send_vk_message(peer_id, "\n".join(lines), attachments=vk_attachments[:10])
+    header = f"📚 Домашнее задание\n🗓 {weekday}, {display_date}"
+
+    if not with_hw:
+        msg_text = f"{header}\n\n✅ Домашнего задания нет ни по одному предмету."
+    else:
+        parts = [header, "", "— Домашнее задание —", ""]
+        parts.append("\n\n".join(with_hw))
+        if without_hw:
+            parts.append("")
+            parts.append("— Без ДЗ —")
+            parts.append(", ".join(without_hw))
+        msg_text = "\n".join(parts)
+
+    send_vk_message(peer_id, msg_text, attachments=vk_attachments[:10])
+
+def parse_date_arg(text):
+    s = text.strip().replace("-", ".").replace("/", ".")
+    parts = s.split(".")
+    try:
+        if len(parts) == 3:
+            d, m, y = parts
+            if len(y) == 2:
+                y = "20" + y
+            return datetime(int(y), int(m), int(d), tzinfo=MSK_TZ)
+        elif len(parts) == 2:
+            d, m = parts
+            now = datetime.now(MSK_TZ)
+            year = now.year
+            dt = datetime(year, int(m), int(d), tzinfo=MSK_TZ)
+            if dt.date() < now.date():
+                dt = datetime(year + 1, int(m), int(d), tzinfo=MSK_TZ)
+            return dt
+    except Exception:
+        return None
+    return None
 
 def background_monitor():
     print("🚀 Фоновый мониторинг NetSchool запущен!", flush=True)
@@ -294,6 +391,42 @@ def background_monitor():
         except Exception as e:
             print(f"❌ Ошибка проверки: {e}", flush=True)
         time.sleep(CHECK_INTERVAL)
+
+def scheduler_loop():
+    print("⏰ Планировщик (09:00 открепление / 17:00 ДЗ) запущен!", flush=True)
+    last_unpin_date = None
+    last_dz_date = None
+
+    while True:
+        try:
+            now = datetime.now(MSK_TZ)
+            today = now.strftime("%Y-%m-%d")
+
+            if now.hour == AUTO_UNPIN_TIME[0] and now.minute == AUTO_UNPIN_TIME[1] and last_unpin_date != today:
+                info = load_pinned_info()
+                if info:
+                    try:
+                        vk.messages.unpin(peer_id=info["peer_id"], message_id=info["cmid"])
+                        print(f"📌 Открепил сообщение {info['cmid']} в чате {info['peer_id']}", flush=True)
+                    except Exception as e:
+                        print(f"⚠️ Не удалось открепить: {e}", flush=True)
+                    clear_pinned_info()
+                last_unpin_date = today
+
+            if now.hour == AUTO_DZ_TIME[0] and now.minute == AUTO_DZ_TIME[1] and last_dz_date != today:
+                target_peer = get_target_peer_id()
+                try:
+                    tomorrow = datetime.now(MSK_TZ) + timedelta(days=1)
+                    fetch_and_send_homework(target_peer, tomorrow)
+                    print(f"📚 Отправил ДЗ на {tomorrow.strftime('%d.%m.%Y')} в чат {target_peer}", flush=True)
+                except Exception as e:
+                    print(f"⚠️ Ошибка авто-ДЗ: {e}", flush=True)
+                last_dz_date = today
+
+        except Exception as e:
+            print(f"⚠️ Ошибка планировщика: {e}", flush=True)
+
+        time.sleep(30)
 
 def listen_vk_commands():
     group_id = vk.groups.getById()[0]["id"]
@@ -331,7 +464,7 @@ def listen_vk_commands():
         elif clean_cmd in ["дз", "домашка", "дз на завтра", "дз завтра", "домашка на завтра"]:
             send_vk_message(peer_id, "⏳ Получаю домашнее задание на завтра из дневника...")
             try:
-                tomorrow = datetime.now() + timedelta(days=1)
+                tomorrow = datetime.now(MSK_TZ) + timedelta(days=1)
                 fetch_and_send_homework(peer_id, tomorrow)
             except Exception as e:
                 send_vk_message(peer_id, f"❌ Ошибка получения ДЗ: {e}")
@@ -339,10 +472,22 @@ def listen_vk_commands():
         elif clean_cmd in ["дз сегодня", "дз на сегодня", "домашка сегодня"]:
             send_vk_message(peer_id, "⏳ Получаю домашнее задание на сегодня...")
             try:
-                today = datetime.now()
+                today = datetime.now(MSK_TZ)
                 fetch_and_send_homework(peer_id, today)
             except Exception as e:
                 send_vk_message(peer_id, f"❌ Ошибка получения ДЗ: {e}")
+
+        elif clean_cmd.startswith("дз ") or clean_cmd.startswith("домашка "):
+            date_part = clean_cmd.split(" ", 1)[1].strip()
+            dt = parse_date_arg(date_part)
+            if not dt:
+                send_vk_message(peer_id, "❌ Не понял дату. Пример: «дз 17.11.27» или «дз 17.11.2027»")
+            else:
+                send_vk_message(peer_id, f"⏳ Получаю ДЗ на {dt.strftime('%d.%m.%Y')}...")
+                try:
+                    fetch_and_send_homework(peer_id, dt)
+                except Exception as e:
+                    send_vk_message(peer_id, f"❌ Ошибка получения ДЗ: {e}")
 
         elif clean_cmd in ["проверить", "обнови", "обновить"]:
             send_vk_message(peer_id, "⏳ Проверяю свежие объявления в NetSchool...")
@@ -378,8 +523,9 @@ def listen_vk_commands():
             help_text = (
                 "🤖 Команды бота 10а:\n"
                 "• замена — актуальная замена уроков для 10/10а\n"
-                "• дз — домашнее задание на завтра (нумерованным списком + файлы)\n"
+                "• дз — домашнее задание на завтра (списком + файлы)\n"
                 "• дз сегодня — домашнее задание на сегодня\n"
+                "• дз 17.11.27 — ДЗ на указанную дату\n"
                 "• звонки — расписание звонков\n"
                 "• проверить — принудительно проверить новые замены\n"
                 "• статус — проверить работу бота\n"
@@ -388,8 +534,10 @@ def listen_vk_commands():
             send_vk_message(peer_id, help_text)
 
 if __name__ == "__main__":
-    t = threading.Thread(target=background_monitor, daemon=True)
-    t.start()
+    t1 = threading.Thread(target=background_monitor, daemon=True)
+    t2 = threading.Thread(target=scheduler_loop, daemon=True)
+    t1.start()
+    t2.start()
     while True:
         try:
             listen_vk_commands()
