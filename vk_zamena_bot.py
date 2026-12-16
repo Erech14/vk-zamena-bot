@@ -224,7 +224,7 @@ def send_and_pin_vk_message(peer_id, text, attachments=None):
             print(f"⚠️ Не удалось закрепить сообщение: {e}", flush=True)
     return msg_id
 
-def process_and_send_ann(ann, peer_id=None, prefix="🔔", pin=False, to_tg=True):
+def build_ann_text(ann, prefix="🔔"):
     title = (ann.get("title") or "Замена уроков").strip()
     author_name = ann.get("author", {}).get("name", "Администрация")
     attachments = ann.get("attachments") or []
@@ -251,11 +251,14 @@ def process_and_send_ann(ann, peer_id=None, prefix="🔔", pin=False, to_tg=True
     day_phrase = extract_day_phrase(title)
 
     if download_failed:
-        msg_text = f"{prefix} {title}\n👤 {author_name}\n\n⚠️ Не удалось скачать файл с заменами. Попробуй через минуту."
+        return f"{prefix} {title}\n👤 {author_name}\n\n⚠️ Не удалось скачать файл с заменами. Попробуй через минуту."
     elif parsed_lessons:
-        msg_text = f"{prefix} {title}\n👤 {author_name}\n\n{parsed_lessons}"
+        return f"{prefix} {title}\n👤 {author_name}\n\n{parsed_lessons}"
     else:
-        msg_text = f"{prefix} {title}\n👤 {author_name}\n\n✅ Замены {day_phrase} для 10/10а класса нету."
+        return f"{prefix} {title}\n👤 {author_name}\n\n✅ Замены {day_phrase} для 10/10а класса нету."
+
+def process_and_send_ann(ann, peer_id=None, prefix="🔔", pin=False, to_tg=True):
+    msg_text = build_ann_text(ann, prefix=prefix)
 
     target = peer_id if peer_id is not None else get_target_peer_id()
 
@@ -333,7 +336,8 @@ def get_assignment_attachments(assignment_id):
             print(f"⚠️ Ошибка вложений ДЗ {assignment_id}: {e}", flush=True)
     return files_data
 
-def fetch_and_send_homework(peer_id, target_date, to_tg=True):
+def build_homework_data(target_date, vk_peer_id=None):
+    """Собирает ДЗ. Возвращает (msg_text, vk_attachments, tg_files)."""
     date_str = target_date.strftime("%Y-%m-%d")
     display_date = target_date.strftime("%d.%m.%Y")
     weekdays = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
@@ -345,11 +349,7 @@ def fetch_and_send_homework(peer_id, target_date, to_tg=True):
     lessons = cm_resp.json()
 
     if not lessons:
-        msg = f"📭 {weekday}, {display_date}\n\nУроков в расписании нет (выходной или каникулы)."
-        send_vk_message(peer_id, msg)
-        if to_tg and TG_API and get_tg_chat_id():
-            tg_send_text(msg)
-        return
+        return f"📭 {weekday}, {display_date}\n\nУроков в расписании нет (выходной или каникулы).", [], []
 
     assignment_ids = []
     for lesson in lessons:
@@ -401,8 +401,9 @@ def fetch_and_send_homework(peer_id, target_date, to_tg=True):
                         for fname, fbytes in files:
                             try:
                                 att_counter += 1
-                                vk_att = upload_bytes_to_vk(peer_id, fbytes, f"{subj}_{fname}")
-                                vk_attachments.append(vk_att)
+                                if vk_peer_id is not None:
+                                    vk_att = upload_bytes_to_vk(vk_peer_id, fbytes, f"{subj}_{fname}")
+                                    vk_attachments.append(vk_att)
                                 lesson_atts.append(att_counter)
                                 tg_files.append((f"{subj}_{fname}", fbytes))
                             except Exception as e:
@@ -431,11 +432,21 @@ def fetch_and_send_homework(peer_id, target_date, to_tg=True):
             parts.append(", ".join(without_hw))
         msg_text = "\n".join(parts)
 
+    return msg_text, vk_attachments, tg_files
+
+def fetch_and_send_homework(peer_id, target_date, to_tg=True):
+    msg_text, vk_attachments, tg_files = build_homework_data(target_date, vk_peer_id=peer_id)
     send_vk_message(peer_id, msg_text, attachments=vk_attachments[:10])
     if to_tg and TG_API and get_tg_chat_id():
         tg_send_text(msg_text)
         for fname, fbytes in tg_files[:10]:
             tg_send_file(fbytes, fname)
+
+def send_homework_to_tg(chat_id, target_date):
+    msg_text, _, tg_files = build_homework_data(target_date, vk_peer_id=None)
+    tg_send_text(msg_text, chat_id=chat_id)
+    for fname, fbytes in tg_files[:10]:
+        tg_send_file(fbytes, fname, chat_id=chat_id)
 
 def parse_date_arg(text):
     """Понимает 17.11.27, 17.11.2027, 17-11-27, 17.11"""
@@ -478,7 +489,6 @@ def scheduler_loop():
             now = datetime.now(MSK_TZ)
             today = now.strftime("%Y-%m-%d")
 
-            # 09:00 МСК — открепляем вчерашнюю замену
             if now.hour == AUTO_UNPIN_TIME[0] and now.minute == AUTO_UNPIN_TIME[1] and last_unpin_date != today:
                 info = load_pinned_info()
                 if info:
@@ -490,7 +500,6 @@ def scheduler_loop():
                     clear_pinned_info()
                 last_unpin_date = today
 
-            # 17:00 МСК — отправляем ДЗ на следующий день
             if now.hour == AUTO_DZ_TIME[0] and now.minute == AUTO_DZ_TIME[1] and last_dz_date != today:
                 target_peer = get_target_peer_id()
                 try:
@@ -635,11 +644,16 @@ def listen_tg_commands():
                 if not chat_id or not text:
                     continue
 
-                if text in ["сюда", "привязать"] and (not TG_ADMIN_IDS or msg.get("from", {}).get("id") in TG_ADMIN_IDS):
+                clean_cmd = text.lstrip("/!.")
+                if text.startswith("@") or " " in text and text.split()[0].startswith("@"):
+                    parts = text.split()
+                    clean_cmd = " ".join(parts[1:]) if len(parts) > 1 else ""
+
+                if clean_cmd in ["сюда", "привязать"] and (not TG_ADMIN_IDS or msg.get("from", {}).get("id") in TG_ADMIN_IDS):
                     set_tg_chat_id(chat_id)
                     tg_send_text(f"✅ Этот Telegram-чат сохранён (ID: {chat_id}).", chat_id=chat_id)
 
-                elif text in ["замена", "замены", "расписание"]:
+                elif clean_cmd in ["замена", "замены", "расписание", "актуальная замена"]:
                     tg_send_text("⏳ Получаю данные о заменах...", chat_id=chat_id)
                     try:
                         announcements = fetch_sorted_announcements()
@@ -648,30 +662,65 @@ def listen_tg_commands():
                             None
                         )
                         if target_ann:
-                            title = (target_ann.get("title") or "Замена уроков").strip()
-                            author_name = target_ann.get("author", {}).get("name", "Администрация")
-                            atts = target_ann.get("attachments") or []
-                            parsed = ""
-                            if atts:
-                                att_id = atts[0].get("attachmentId")
-                                fname = (atts[0].get("fileName") or "zamena.docx").lower()
-                                dl = ns_get(f"{BASE_HOST}/api/mobile/attachments/{att_id}", timeout=30)
-                                if dl.status_code == 200 and fname.endswith(".docx"):
-                                    parsed = extract_class_10_from_docx(dl.content)
-                            msg_txt = f"📋 {title}\n👤 {author_name}\n\n" + (parsed or "✅ Замены для 10/10а нету.")
+                            msg_txt = build_ann_text(target_ann, prefix="📋")
                             tg_send_text(msg_txt, chat_id=chat_id)
                         else:
                             tg_send_text("📭 Замен не найдено.", chat_id=chat_id)
                     except Exception as e:
                         tg_send_text(f"❌ Ошибка: {e}", chat_id=chat_id)
 
-                elif text in ["дз", "домашка", "дз на завтра"]:
+                elif clean_cmd in ["дз", "домашка", "дз на завтра", "дз завтра", "домашка на завтра"]:
                     tg_send_text("⏳ Получаю ДЗ на завтра...", chat_id=chat_id)
                     try:
                         tomorrow = datetime.now(MSK_TZ) + timedelta(days=1)
-                        fetch_and_send_homework(chat_id, tomorrow, to_tg=False)
+                        send_homework_to_tg(chat_id, tomorrow)
                     except Exception as e:
                         tg_send_text(f"❌ Ошибка: {e}", chat_id=chat_id)
+
+                elif clean_cmd in ["дз сегодня", "дз на сегодня", "домашка сегодня"]:
+                    tg_send_text("⏳ Получаю ДЗ на сегодня...", chat_id=chat_id)
+                    try:
+                        today = datetime.now(MSK_TZ)
+                        send_homework_to_tg(chat_id, today)
+                    except Exception as e:
+                        tg_send_text(f"❌ Ошибка: {e}", chat_id=chat_id)
+
+                elif clean_cmd.startswith("дз ") or clean_cmd.startswith("домашка "):
+                    date_part = clean_cmd.split(" ", 1)[1].strip()
+                    dt = parse_date_arg(date_part)
+                    if not dt:
+                        tg_send_text("❌ Не понял дату. Пример: «дз 17.11.27»", chat_id=chat_id)
+                    else:
+                        tg_send_text(f"⏳ Получаю ДЗ на {dt.strftime('%d.%m.%Y')}...", chat_id=chat_id)
+                        try:
+                            send_homework_to_tg(chat_id, dt)
+                        except Exception as e:
+                            tg_send_text(f"❌ Ошибка: {e}", chat_id=chat_id)
+
+                elif clean_cmd in ["звонки", "расписание звонков"]:
+                    bells = (
+                        "⏰ Расписание звонков:\n"
+                        "1 урок: 08:00 – 08:40\n"
+                        "2 урок: 08:55 – 09:35\n"
+                        "3 урок: 09:55 – 10:35\n"
+                        "4 урок: 10:55 – 11:35\n"
+                        "5 урок: 11:55 – 12:35\n"
+                        "6 урок: 12:45 – 13:25\n"
+                        "7 урок: 13:35 – 14:15"
+                    )
+                    tg_send_text(bells, chat_id=chat_id)
+
+                elif clean_cmd in ["помощь", "команды", "help"]:
+                    help_text = (
+                        "🤖 Команды бота 10а:\n"
+                        "• замена — актуальная замена\n"
+                        "• дз — ДЗ на завтра\n"
+                        "• дз сегодня — ДЗ на сегодня\n"
+                        "• дз 17.11.27 — ДЗ на дату\n"
+                        "• звонки — расписание звонков\n"
+                        "• сюда — привязать этот чат"
+                    )
+                    tg_send_text(help_text, chat_id=chat_id)
 
         except Exception as e:
             print(f"⚠️ Ошибка ТГ-слушателя: {e}", flush=True)
