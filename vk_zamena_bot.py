@@ -21,7 +21,6 @@ AUTH_TOKEN = os.getenv("AUTH_TOKEN")
 VK_TOKEN = os.getenv("VK_TOKEN")
 DEFAULT_PEER_ID = 2000000001
 
-# --- Telegram ---
 TG_TOKEN = os.getenv("TG_TOKEN")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID")
 TG_ADMIN_IDS = [int(x) for x in os.getenv("TG_ADMIN_IDS", "").split(",") if x.strip().isdigit()]
@@ -40,8 +39,8 @@ LAST_CHECK_STR = "ещё не было"
 
 MSK_TZ = ZoneInfo("Europe/Moscow")
 PIN_FILE = os.path.join(DATA_DIR, "pinned_announcement.txt")
-AUTO_DZ_TIME = (17, 0)   # 17:00 МСК — отправка ДЗ на завтра
-AUTO_UNPIN_TIME = (9, 0) # 09:00 МСК — открепление замены
+AUTO_DZ_TIME = (17, 0)
+AUTO_UNPIN_TIME = (9, 0)
 
 vk_session = vk_api.VkApi(token=VK_TOKEN)
 vk = vk_session.get_api()
@@ -55,7 +54,6 @@ NS_HEADERS = {
 def ns_get(url, timeout=30):
     return requests.get(url, headers=NS_HEADERS, timeout=timeout)
 
-# ---------- ВК ----------
 def get_target_peer_id():
     if os.path.exists(CHAT_FILE):
         try:
@@ -84,7 +82,6 @@ def save_seen(seen_set):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(list(seen_set), f, ensure_ascii=False)
 
-# ---------- ТГ ----------
 def get_tg_chat_id():
     if os.path.exists(TG_CHAT_FILE):
         try:
@@ -135,7 +132,6 @@ def tg_send_file(file_bytes, filename, caption=None, chat_id=None):
         print(f"⚠️ Ошибка отправки файла в ТГ: {e}", flush=True)
         return None
 
-# ---------- Общие функции ----------
 def extract_class_10_from_docx(file_bytes):
     doc = Document(BytesIO(file_bytes))
     results = []
@@ -205,7 +201,6 @@ def clear_pinned_info():
             pass
 
 def send_and_pin_vk_message(peer_id, text, attachments=None):
-    """Отправляет сообщение и закрепляет его. Возвращает message_id."""
     resp = vk.messages.send(
         peer_id=peer_id,
         message=text[:4000],
@@ -259,7 +254,6 @@ def build_ann_text(ann, prefix="🔔"):
 
 def process_and_send_ann(ann, peer_id=None, prefix="🔔", pin=False, to_tg=True):
     msg_text = build_ann_text(ann, prefix=prefix)
-
     target = peer_id if peer_id is not None else get_target_peer_id()
 
     if pin:
@@ -336,8 +330,7 @@ def get_assignment_attachments(assignment_id):
             print(f"⚠️ Ошибка вложений ДЗ {assignment_id}: {e}", flush=True)
     return files_data
 
-def build_homework_data(target_date, vk_peer_id=None):
-    """Собирает ДЗ. Возвращает (msg_text, vk_attachments, tg_files)."""
+def build_homework_data(target_date, vk_peer_id=None, upload_to_vk=False):
     date_str = target_date.strftime("%Y-%m-%d")
     display_date = target_date.strftime("%d.%m.%Y")
     weekdays = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
@@ -401,7 +394,7 @@ def build_homework_data(target_date, vk_peer_id=None):
                         for fname, fbytes in files:
                             try:
                                 att_counter += 1
-                                if vk_peer_id is not None:
+                                if upload_to_vk and vk_peer_id is not None:
                                     vk_att = upload_bytes_to_vk(vk_peer_id, fbytes, f"{subj}_{fname}")
                                     vk_attachments.append(vk_att)
                                 lesson_atts.append(att_counter)
@@ -435,7 +428,7 @@ def build_homework_data(target_date, vk_peer_id=None):
     return msg_text, vk_attachments, tg_files
 
 def fetch_and_send_homework(peer_id, target_date, to_tg=True):
-    msg_text, vk_attachments, tg_files = build_homework_data(target_date, vk_peer_id=peer_id)
+    msg_text, vk_attachments, tg_files = build_homework_data(target_date, vk_peer_id=peer_id, upload_to_vk=True)
     send_vk_message(peer_id, msg_text, attachments=vk_attachments[:10])
     if to_tg and TG_API and get_tg_chat_id():
         tg_send_text(msg_text)
@@ -443,13 +436,15 @@ def fetch_and_send_homework(peer_id, target_date, to_tg=True):
             tg_send_file(fbytes, fname)
 
 def send_homework_to_tg(chat_id, target_date):
-    msg_text, _, tg_files = build_homework_data(target_date, vk_peer_id=None)
+    msg_text, _, tg_files = build_homework_data(target_date, vk_peer_id=None, upload_to_vk=False)
     tg_send_text(msg_text, chat_id=chat_id)
     for fname, fbytes in tg_files[:10]:
-        tg_send_file(fbytes, fname, chat_id=chat_id)
+        try:
+            tg_send_file(fbytes, fname, chat_id=chat_id)
+        except Exception as e:
+            print(f"⚠️ Ошибка файла ТГ: {e}", flush=True)
 
 def parse_date_arg(text):
-    """Понимает 17.11.27, 17.11.2027, 17-11-27, 17.11"""
     s = text.strip().replace("-", ".").replace("/", ".")
     parts = s.split(".")
     try:
@@ -515,7 +510,6 @@ def scheduler_loop():
 
         time.sleep(30)
 
-# ---------- ВК-команды ----------
 def listen_vk_commands():
     group_id = vk.groups.getById()[0]["id"]
     longpoll = VkBotLongPoll(vk_session, group_id)
@@ -621,7 +615,6 @@ def listen_vk_commands():
             )
             send_vk_message(peer_id, help_text)
 
-# ---------- ТГ-команды ----------
 def listen_tg_commands():
     if not TG_API:
         return
@@ -645,8 +638,8 @@ def listen_tg_commands():
                     continue
 
                 clean_cmd = text.lstrip("/!.")
-                if text.startswith("@") or " " in text and text.split()[0].startswith("@"):
-                    parts = text.split()
+                if clean_cmd.startswith("@"):
+                    parts = clean_cmd.split()
                     clean_cmd = " ".join(parts[1:]) if len(parts) > 1 else ""
 
                 if clean_cmd in ["сюда", "привязать"] and (not TG_ADMIN_IDS or msg.get("from", {}).get("id") in TG_ADMIN_IDS):
