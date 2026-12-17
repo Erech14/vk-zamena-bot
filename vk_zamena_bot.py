@@ -63,6 +63,9 @@ BOT_COMMANDS = {
     "замена", "замены", "замена сегодня", "замена на сегодня", "расписание", "актуальная замена",
     "дз", "домашка", "дз на завтра", "дз завтра", "домашка на завтра",
     "дз сегодня", "дз на сегодня", "домашка сегодня",
+    "дз послезавтра", "дз на послезавтра", "домашка послезавтра",
+    "дз вчера", "дз на вчера", "домашка вчера",
+    "дз позавчера", "дз на позавчера", "домашка позавчера",
     "проверить", "обнови", "обновить",
     "звонки", "расписание звонков",
     "статус", "пинг", "ping",
@@ -616,7 +619,7 @@ def build_homework_data(target_date, vk_peer_id=None, upload_to_vk=False):
 
     return msg_text, vk_attachments, tg_files
 
-def fetch_and_send_homework(peer_id, target_date, to_tg=True):
+def fetch_and_send_homework(peer_id, target_date, to_tg=False):
     msg_text, vk_attachments, tg_files = build_homework_data(target_date, vk_peer_id=peer_id, upload_to_vk=True)
     send_vk_message(peer_id, msg_text, attachments=vk_attachments[:10])
     if to_tg and TG_API and get_tg_chat_id():
@@ -634,22 +637,33 @@ def send_homework_to_tg(chat_id, target_date):
             print(f"⚠️ Ошибка файла ТГ: {e}", flush=True)
 
 def parse_date_arg(text):
+    """Понимает: 17, 17.12, 17.12.26, 17.12.2026, 17-12-26, 17/12/26"""
     s = text.strip().replace("-", ".").replace("/", ".")
-    parts = s.split(".")
+    parts = [p for p in s.split(".") if p.strip()]
     try:
-        if len(parts) == 3:
+        now = datetime.now(MSK_TZ)
+        if len(parts) == 1 and parts[0].isdigit():
+            day = int(parts[0])
+            month = now.month
+            year = now.year
+            dt = datetime(year, month, day, tzinfo=MSK_TZ)
+            if dt.date() < now.date():
+                next_month = month % 12 + 1
+                next_year = year + (1 if month == 12 else 0)
+                dt = datetime(next_year, next_month, day, tzinfo=MSK_TZ)
+            return dt
+        elif len(parts) == 2:
+            d, m = parts
+            year = now.year
+            dt = datetime(year, int(m), int(d), tzinfo=MSK_TZ)
+            if dt.date() < now.date() - timedelta(days=180):
+                dt = datetime(year + 1, int(m), int(d), tzinfo=MSK_TZ)
+            return dt
+        elif len(parts) == 3:
             d, m, y = parts
             if len(y) == 2:
                 y = "20" + y
             return datetime(int(y), int(m), int(d), tzinfo=MSK_TZ)
-        elif len(parts) == 2:
-            d, m = parts
-            now = datetime.now(MSK_TZ)
-            year = now.year
-            dt = datetime(year, int(m), int(d), tzinfo=MSK_TZ)
-            if dt.date() < now.date():
-                dt = datetime(year + 1, int(m), int(d), tzinfo=MSK_TZ)
-            return dt
     except Exception:
         return None
     return None
@@ -662,8 +676,6 @@ def count_lessons_from_text(text):
     nums = [l for l in lines if re.match(r'^\d+[\s.)-]', l)]
     if nums:
         return len(nums)
-    if re.search(r'\b3\s*урок', text or "", flags=re.IGNORECASE):
-        return 3
     return len([l for l in lines if not l.startswith("📚")])
 
 def is_three_lessons_today():
@@ -686,7 +698,6 @@ def is_three_lessons_today():
             break
     except Exception as e:
         print(f"⚠️ Ошибка проверки замен на 3 урока: {e}", flush=True)
-
     try:
         today = datetime.now(MSK_TZ).strftime("%Y-%m-%d")
         cm_url = f"{BASE_HOST}/api/mobile/classmeetings?studentIds={STUDENT_ID}&startDate={today}&endDate={today}&lng=ru&appVersion=2.0.6"
@@ -704,18 +715,15 @@ def forward_vk_to_tg(msg):
     from_id = msg.get("from_id")
     if from_id is None or from_id <= 0:
         return
-
     sender = "Пользователь ВК"
     try:
         u = vk.users.get(user_ids=from_id)[0]
         sender = f"{u.get('first_name','')} {u.get('last_name','')}".strip() or sender
     except Exception:
         pass
-
     text = (msg.get("text") or "").strip()
     atts = msg.get("attachments") or []
     tg_cid = get_tg_chat_id()
-
     sent_photo = False
     for att in atts:
         if att.get("type") == "photo":
@@ -734,7 +742,6 @@ def forward_vk_to_tg(msg):
                         text = ""
                     except Exception:
                         pass
-
     extras = []
     for att in atts:
         t = att.get("type")
@@ -747,10 +754,8 @@ def forward_vk_to_tg(msg):
             extras.append("🎬 Видео")
         elif t and t != "photo":
             extras.append(f"📎 {t}")
-
     if extras:
         text = (text + "\n" if text else "") + " ".join(extras)
-
     if text or not sent_photo:
         if text:
             tg_send_text(f"💬 Из ВК | {sender}:\n{text}", chat_id=tg_cid)
@@ -774,7 +779,6 @@ def scheduler_loop():
             state = load_sched_state()
             changed = False
 
-            # 09:00 МСК — открепляем в обоих мессенджерах
             if now.hour == 9 and state.get("unpin_date") != today:
                 info = load_pinned_info()
                 if info:
@@ -791,7 +795,6 @@ def scheduler_loop():
                 state["unpin_date"] = today
                 changed = True
 
-            # 10:30 МСК Пн–Пт: если всего 3 урока
             if now.weekday() < 5 and now.hour == 10 and now.minute >= 30 and state.get("three_lessons_checked") != today:
                 if is_three_lessons_today():
                     text = "⏰ Сегодня всего 3 урока! Скоро будем кушать — приятного аппетита! 🍽"
@@ -801,7 +804,6 @@ def scheduler_loop():
                 state["three_lessons_checked"] = today
                 changed = True
 
-            # 11:30 МСК Пн–Пт: напоминание про еду
             if now.weekday() < 5 and now.hour == 11 and now.minute >= 30 and state.get("lunch_date") != today:
                 text = "🍽 Скоро будем кушать! Приятного аппетита!"
                 send_vk_message(get_target_peer_id(), text)
@@ -810,7 +812,6 @@ def scheduler_loop():
                 changed = True
                 print("🍽 Отправил обеденное напоминание", flush=True)
 
-            # 17:00 МСК: авто-ДЗ на завтра в ВК и ТГ
             if now.hour == 17 and state.get("dz_date") != today:
                 target_peer = get_target_peer_id()
                 try:
@@ -858,7 +859,6 @@ def listen_vk_commands():
         is_from_bot = (from_id is None or from_id <= 0 or (group_id and from_id == -group_id))
         is_cmd = (clean_cmd in BOT_COMMANDS) or clean_cmd.startswith("дз ") or clean_cmd.startswith("домашка ")
 
-        # Пересылка ВК -> ТГ (только пользовательские не-командные сообщения)
         if not is_from_bot and not is_cmd and not raw_text.startswith("/"):
             try:
                 forward_vk_to_tg(msg)
@@ -900,11 +900,35 @@ def listen_vk_commands():
             except Exception as e:
                 send_vk_message(peer_id, f"❌ Ошибка получения ДЗ: {e}")
 
+        elif clean_cmd in ["дз послезавтра", "дз на послезавтра", "домашка послезавтра"]:
+            send_vk_message(peer_id, "⏳ Получаю домашнее задание на послезавтра...")
+            try:
+                dt = datetime.now(MSK_TZ) + timedelta(days=2)
+                fetch_and_send_homework(peer_id, dt, to_tg=False)
+            except Exception as e:
+                send_vk_message(peer_id, f"❌ Ошибка получения ДЗ: {e}")
+
+        elif clean_cmd in ["дз вчера", "дз на вчера", "домашка вчера"]:
+            send_vk_message(peer_id, "⏳ Получаю домашнее задание на вчера...")
+            try:
+                dt = datetime.now(MSK_TZ) - timedelta(days=1)
+                fetch_and_send_homework(peer_id, dt, to_tg=False)
+            except Exception as e:
+                send_vk_message(peer_id, f"❌ Ошибка получения ДЗ: {e}")
+
+        elif clean_cmd in ["дз позавчера", "дз на позавчера", "домашка позавчера"]:
+            send_vk_message(peer_id, "⏳ Получаю домашнее задание на позавчера...")
+            try:
+                dt = datetime.now(MSK_TZ) - timedelta(days=2)
+                fetch_and_send_homework(peer_id, dt, to_tg=False)
+            except Exception as e:
+                send_vk_message(peer_id, f"❌ Ошибка получения ДЗ: {e}")
+
         elif clean_cmd.startswith("дз ") or clean_cmd.startswith("домашка "):
             date_part = clean_cmd.split(" ", 1)[1].strip()
             dt = parse_date_arg(date_part)
             if not dt:
-                send_vk_message(peer_id, "❌ Не понял дату. Пример: «дз 17.11.27» или «дз 17.11.2027»")
+                send_vk_message(peer_id, "❌ Не понял дату. Примеры: «дз 17», «дз 17.12», «дз 17.12.26»")
             else:
                 send_vk_message(peer_id, f"⏳ Получаю ДЗ на {dt.strftime('%d.%m.%Y')}...")
                 try:
@@ -945,14 +969,14 @@ def listen_vk_commands():
         elif clean_cmd in ["помощь", "команды", "help"]:
             help_text = (
                 "🤖 Команды бота 10а:\n"
-                "• замена — актуальная замена (с закреплением)\n"
-                "• дз — домашнее задание на завтра\n"
-                "• дз сегодня — ДЗ на сегодня\n"
-                "• дз 17.11.27 — ДЗ на указанную дату\n"
+                "• замена — актуальная замена (закрепляется)\n"
+                "• дз — ДЗ на завтра\n"
+                "• дз сегодня / дз вчера / дз позавчера / дз послезавтра\n"
+                "• дз 17 / дз 17.12 / дз 17.12.26 — ДЗ на дату\n"
                 "• звонки — расписание звонков\n"
                 "• проверить — проверить новые замены\n"
                 "• статус — проверить работу бота\n"
-                "• сюда — привязать чат (для админа)"
+                "• сюда — привязать чат (админ)"
             )
             send_vk_message(peer_id, help_text)
 
@@ -1022,11 +1046,35 @@ def listen_tg_commands():
                     except Exception as e:
                         tg_send_text(f"❌ Ошибка: {e}", chat_id=chat_id)
 
+                elif clean_cmd in ["дз послезавтра", "дз на послезавтра", "домашка послезавтра"]:
+                    tg_send_text("⏳ Получаю ДЗ на послезавтра...", chat_id=chat_id)
+                    try:
+                        dt = datetime.now(MSK_TZ) + timedelta(days=2)
+                        send_homework_to_tg(chat_id, dt)
+                    except Exception as e:
+                        tg_send_text(f"❌ Ошибка: {e}", chat_id=chat_id)
+
+                elif clean_cmd in ["дз вчера", "дз на вчера", "домашка вчера"]:
+                    tg_send_text("⏳ Получаю ДЗ на вчера...", chat_id=chat_id)
+                    try:
+                        dt = datetime.now(MSK_TZ) - timedelta(days=1)
+                        send_homework_to_tg(chat_id, dt)
+                    except Exception as e:
+                        tg_send_text(f"❌ Ошибка: {e}", chat_id=chat_id)
+
+                elif clean_cmd in ["дз позавчера", "дз на позавчера", "домашка позавчера"]:
+                    tg_send_text("⏳ Получаю ДЗ на позавчера...", chat_id=chat_id)
+                    try:
+                        dt = datetime.now(MSK_TZ) - timedelta(days=2)
+                        send_homework_to_tg(chat_id, dt)
+                    except Exception as e:
+                        tg_send_text(f"❌ Ошибка: {e}", chat_id=chat_id)
+
                 elif clean_cmd.startswith("дз ") or clean_cmd.startswith("домашка "):
                     date_part = clean_cmd.split(" ", 1)[1].strip()
                     dt = parse_date_arg(date_part)
                     if not dt:
-                        tg_send_text("❌ Не понял дату. Пример: «дз 17.11.27»", chat_id=chat_id)
+                        tg_send_text("❌ Не понял дату. Примеры: «дз 17», «дз 17.12», «дз 17.12.26»", chat_id=chat_id)
                     else:
                         tg_send_text(f"⏳ Получаю ДЗ на {dt.strftime('%d.%m.%Y')}...", chat_id=chat_id)
                         try:
@@ -1050,10 +1098,10 @@ def listen_tg_commands():
                 elif clean_cmd in ["помощь", "команды", "help"]:
                     help_text = (
                         "🤖 Команды бота 10а:\n"
-                        "• замена — актуальная замена (с закреплением)\n"
+                        "• замена — актуальная замена (закрепляется)\n"
                         "• дз — ДЗ на завтра\n"
-                        "• дз сегодня — ДЗ на сегодня\n"
-                        "• дз 17.11.27 — ДЗ на дату\n"
+                        "• дз сегодня / дз вчера / дз позавчера / дз послезавтра\n"
+                        "• дз 17 / дз 17.12 / дз 17.12.26 — ДЗ на дату\n"
                         "• звонки — расписание звонков\n"
                         "• сюда — привязать этот чат"
                     )
