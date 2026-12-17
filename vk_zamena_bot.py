@@ -637,7 +637,6 @@ def send_homework_to_tg(chat_id, target_date):
             print(f"⚠️ Ошибка файла ТГ: {e}", flush=True)
 
 def parse_date_arg(text):
-    """Понимает: 17, 17.12, 17.12.26, 17.12.2026, 17-12-26, 17/12/26"""
     s = text.strip().replace("-", ".").replace("/", ".")
     parts = [p for p in s.split(".") if p.strip()]
     try:
@@ -859,7 +858,8 @@ def listen_vk_commands():
         is_from_bot = (from_id is None or from_id <= 0 or (group_id and from_id == -group_id))
         is_cmd = (clean_cmd in BOT_COMMANDS) or clean_cmd.startswith("дз ") or clean_cmd.startswith("домашка ")
 
-        if not is_from_bot and not is_cmd and not raw_text.startswith("/"):
+        # Пересылка ВК -> ТГ ТОЛЬКО из привязанного чата
+        if peer_id == get_target_peer_id() and not is_from_bot and not is_cmd and not raw_text.startswith("/"):
             try:
                 forward_vk_to_tg(msg)
             except Exception as e:
