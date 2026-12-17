@@ -5,6 +5,7 @@ import os
 import re
 import hashlib
 import threading
+import traceback
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -233,6 +234,9 @@ def save_tg_offset(offset):
 
 # ---------- Состояние рассылки замен ----------
 MAX_STATE_DATES = 30
+MAX_SEND_ATTEMPTS = max(1, int(os.getenv("MAX_SEND_ATTEMPTS", "5")))
+RETRY_BASE_SECONDS = max(1, int(os.getenv("RETRY_BASE_SECONDS", "60")))
+RETRY_MAX_SECONDS = max(RETRY_BASE_SECONDS, int(os.getenv("RETRY_MAX_SECONDS", "900")))
 
 def load_old_replacements():
     """Старый формат состояния, нужен только для миграции."""
@@ -280,26 +284,95 @@ def load_sched_state():
 def save_sched_state(state):
     atomic_write(SCHED_STATE_FILE, json.dumps(state, ensure_ascii=False))
 
+# ---------- Результат отправки ----------
+@dataclass
+class DeliveryResult:
+    status: str  # sent | failed | unknown
+    message_id: int = None
+    error: str = ""
+
+
+def _classify_send_exception(exc):
+    """Явный отказ API можно повторять; таймаут/обрыв — уже неизвестно."""
+    if isinstance(exc, RuntimeError) or exc.__class__.__name__ in ("ApiError", "VkApiError"):
+        return "failed"
+    if isinstance(exc, (
+        requests.exceptions.ConnectTimeout,
+        requests.exceptions.SSLError,
+        requests.exceptions.InvalidURL,
+        requests.exceptions.MissingSchema,
+    )):
+        return "failed"
+    # Обрыв/таймаут после отправки запроса: сообщение могло дойти.
+    return "unknown"
+
+
+def _format_send_error(exc):
+    if isinstance(exc, requests.exceptions.RequestException):
+        # В URL Telegram зашит токен, поэтому не выводим текст исключения.
+        return type(exc).__name__
+    return f"{type(exc).__name__}: {exc}"
+
+
 # ---------- Telegram ----------
-def tg_send_text(text, chat_id=None):
+def tg_send_text_result(text, chat_id=None):
     cid = chat_id or get_tg_chat_id()
     if not TG_API or not cid:
-        return None
+        return DeliveryResult("failed", None, "Telegram не настроен")
     first_id = None
+    sent_chunks = 0
     for chunk in split_text(text, 4096):
         try:
             resp = requests.post(
                 f"{TG_API}/sendMessage",
                 json={"chat_id": cid, "text": chunk, "disable_web_page_preview": True},
                 timeout=25
-            ).json()
-            if not resp.get("ok"):
-                log(f"⚠️ ТГ отклонил сообщение: {resp.get('description')}")
-            elif first_id is None:
-                first_id = resp.get("result", {}).get("message_id")
+            )
+            if resp.status_code >= 400:
+                desc = ""
+                try:
+                    desc = str((resp.json() or {}).get("description") or "")
+                except Exception:
+                    pass
+                err = f"HTTP {resp.status_code}" + (f": {desc}" if desc else "")
+                log(f"⚠️ Ошибка отправки в ТГ: {err}")
+                if sent_chunks:
+                    return DeliveryResult("unknown", first_id, f"часть отправлена, затем {err}")
+                return DeliveryResult("failed", None, err)
+            data = resp.json()
+            if not isinstance(data, dict):
+                err = "неожиданный ответ Telegram API"
+                log(f"⚠️ Ошибка отправки в ТГ: {err}")
+                if sent_chunks:
+                    return DeliveryResult("unknown", first_id, f"часть отправлена, затем {err}")
+                return DeliveryResult("unknown", None, err)
+            if not data.get("ok"):
+                desc = str(data.get("description") or "ok=false")
+                log(f"⚠️ ТГ отклонил сообщение: {desc}")
+                if sent_chunks:
+                    return DeliveryResult("unknown", first_id, f"часть отправлена, затем отказ: {desc}")
+                return DeliveryResult("failed", None, desc)
+            if first_id is None:
+                result = data.get("result")
+                if isinstance(result, dict):
+                    first_id = result.get("message_id")
+            sent_chunks += 1
         except Exception as e:
-            log(f"⚠️ Ошибка отправки в ТГ: {type(e).__name__}")
-    return first_id
+            err = type(e).__name__
+            log(f"⚠️ Ошибка отправки в ТГ: {err}")
+            if sent_chunks:
+                return DeliveryResult("unknown", first_id, f"часть отправлена, ошибка: {err}")
+            return DeliveryResult(_classify_send_exception(e), None, err)
+    if sent_chunks:
+        return DeliveryResult("sent", first_id, "")
+    return DeliveryResult("failed", None, "сообщение не отправлено")
+
+
+def tg_send_text(text, chat_id=None):
+    result = tg_send_text_result(text, chat_id=chat_id)
+    if result.status in ("sent", "unknown"):
+        return result.message_id
+    return None
 
 def tg_send_file(file_bytes, filename, caption=None, chat_id=None):
     cid = chat_id or get_tg_chat_id()
@@ -340,9 +413,9 @@ def tg_unpin_message(chat_id, message_id=None):
         log(f"⚠️ Не удалось открепить в ТГ: {type(e).__name__}")
 
 # ---------- ВК ----------
-def send_vk_message(peer_id, text, attachments=None):
-    """Возвращает conversation_message_id первой части или None при ошибке."""
+def send_vk_message_result(peer_id, text, attachments=None):
     first_id = None
+    sent_chunks = 0
     for idx, chunk in enumerate(split_text(text, 4000)):
         try:
             params = {
@@ -352,23 +425,53 @@ def send_vk_message(peer_id, text, attachments=None):
             }
             if attachments and idx == 0:
                 params["attachment"] = ",".join(attachments)
-            item = vk.messages.send(**params)[0]
-            if item.get("error"):
+            response = vk.messages.send(**params)
+            try:
+                item = response[0]
+            except Exception:
+                item = response
+            if isinstance(item, dict) and item.get("error"):
                 raise RuntimeError(item["error"])
+            if not isinstance(item, dict):
+                err = "неожиданный ответ VK API"
+                log(f"⚠️ Ошибка отправки в ВК: {err}")
+                if sent_chunks:
+                    return DeliveryResult("unknown", first_id, f"часть отправлена, затем {err}")
+                return DeliveryResult("unknown", None, err)
             if idx == 0:
                 first_id = item.get("conversation_message_id") or item.get("message_id")
+            sent_chunks += 1
         except Exception as e:
-            log(f"⚠️ Ошибка отправки в ВК: {e}")
-    return first_id
+            err = _format_send_error(e)
+            log(f"⚠️ Ошибка отправки в ВК: {err}")
+            if sent_chunks:
+                return DeliveryResult("unknown", first_id, f"часть отправлена, ошибка: {err}")
+            return DeliveryResult(_classify_send_exception(e), None, err)
+    if sent_chunks:
+        return DeliveryResult("sent", first_id, "")
+    return DeliveryResult("failed", None, "сообщение не отправлено")
 
-def send_and_pin_vk_message(peer_id, text, attachments=None):
-    msg_id = send_vk_message(peer_id, text, attachments=attachments)
-    if msg_id:
+
+def send_vk_message(peer_id, text, attachments=None):
+    """Возвращает conversation_message_id первой части или None при ошибке."""
+    result = send_vk_message_result(peer_id, text, attachments=attachments)
+    if result.status in ("sent", "unknown"):
+        return result.message_id
+    return None
+
+
+def send_and_pin_vk_message_result(peer_id, text, attachments=None):
+    result = send_vk_message_result(peer_id, text, attachments=attachments)
+    if result.message_id:
         try:
-            vk.messages.pin(peer_id=peer_id, conversation_message_id=msg_id)
+            vk.messages.pin(peer_id=peer_id, conversation_message_id=result.message_id)
         except Exception as e:
             log(f"⚠️ Не удалось закрепить в ВК: {e}")
-    return msg_id
+    return result
+
+
+def send_and_pin_vk_message(peer_id, text, attachments=None):
+    return send_and_pin_vk_message_result(peer_id, text, attachments=attachments).message_id
 
 def notify_admins(text):
     for admin_id in VK_ADMIN_IDS:
@@ -639,28 +742,38 @@ def build_ann_text(ann, prefix="🔔", preloaded_bytes=None, attachment=None, pr
     day_phrase = extract_day_phrase(title)
     return f"{prefix} {title}\n👤 {author_name}\n\n✅ Замены {day_phrase} для 10/10а класса нету."
 
-def send_ann_to_vk(ann, peer_id, prefix="🔔", pin=False, preloaded_bytes=None, attachment=None, preloaded_text=None):
+def send_ann_to_vk(ann, peer_id, prefix="🔔", pin=False, preloaded_bytes=None, attachment=None, preloaded_text=None, with_result=False):
     msg_text = build_ann_text(ann, prefix=prefix, preloaded_bytes=preloaded_bytes, attachment=attachment, preloaded_text=preloaded_text)
     if pin:
-        msg_id = send_and_pin_vk_message(peer_id, msg_text)
-        if msg_id:
-            update_pin_state(ann.get("_replacement_date"), vk_peer=peer_id, vk_msg=msg_id)
-        return msg_id
-    return send_vk_message(peer_id, msg_text)
+        result = send_and_pin_vk_message_result(peer_id, msg_text)
+        if result.message_id:
+            update_pin_state(ann.get("_replacement_date"), vk_peer=peer_id, vk_msg=result.message_id)
+    else:
+        result = send_vk_message_result(peer_id, msg_text)
+    if with_result:
+        return result
+    if result.status in ("sent", "unknown"):
+        return result.message_id
+    return None
 
-def send_ann_to_tg(ann, chat_id=None, prefix="🔔", pin=False, preloaded_bytes=None, attachment=None, preloaded_text=None):
+def send_ann_to_tg(ann, chat_id=None, prefix="🔔", pin=False, preloaded_bytes=None, attachment=None, preloaded_text=None, with_result=False):
     cid = chat_id or get_tg_chat_id()
     if not (TG_API and cid):
-        return None
+        result = DeliveryResult("failed", None, "Telegram не настроен")
+        return result if with_result else None
     msg_text = build_ann_text(ann, prefix=prefix, preloaded_bytes=preloaded_bytes, attachment=attachment, preloaded_text=preloaded_text)
-    msg_id = tg_send_text(msg_text, chat_id=cid)
-    if pin and msg_id:
+    result = tg_send_text_result(msg_text, chat_id=cid)
+    if pin and result.message_id:
         old = load_pinned_info()
-        if old.get("tg_msg_id") and old.get("tg_msg_id") != msg_id and old.get("tg_chat_id") == cid:
+        if old.get("tg_msg_id") and old.get("tg_msg_id") != result.message_id and old.get("tg_chat_id") == cid:
             tg_unpin_message(cid, old.get("tg_msg_id"))
-        tg_pin_message(cid, msg_id)
-        update_pin_state(ann.get("_replacement_date"), tg_chat=cid, tg_msg=msg_id)
-    return msg_id
+        tg_pin_message(cid, result.message_id)
+        update_pin_state(ann.get("_replacement_date"), tg_chat=cid, tg_msg=result.message_id)
+    if with_result:
+        return result
+    if result.status in ("sent", "unknown"):
+        return result.message_id
+    return None
 
 def fetch_sorted_announcements():
     url = f"{BASE_HOST}/api/mobile/announcements?studentId={STUDENT_ID}&lng=ru&appVersion=2.0.6"
@@ -668,54 +781,167 @@ def fetch_sorted_announcements():
     resp.raise_for_status()
     return sorted(resp.json(), key=lambda x: int(x.get("announcementId", 0)), reverse=True)
 
+PLATFORMS = ("vk", "tg")
+TERMINAL_SEND_STATUSES = ("sent", "unknown", "skipped")
+
+
+def _legacy_platform_status(rec, platform):
+    status = rec.get(f"{platform}_status")
+    if status:
+        return status
+    if rec.get(f"{platform}_sent") or rec.get(f"{platform}_msg_id"):
+        return "sent"
+    return None
+
+
+def _same_replacement_content(existing, content_sig, sha256):
+    old_sig = existing.get("content_sig")
+    old_sha = existing.get("sha256")
+    if not old_sig and not old_sha:
+        return False
+    if old_sig and old_sig != content_sig:
+        return False
+    if old_sha and sha256 and old_sha != sha256:
+        return False
+    return True
+
+
+def _retry_delay_seconds(attempts):
+    return min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * (2 ** max(0, attempts - 1)))
+
+
 def deliver_replacement(found, current):
-    """Отправляет замену, если она новая или изменилась. True, если что-то отправлялось."""
+    """Отправляет замену один раз для каждой версии файла.
+
+    Статус на платформу: None/pending -> отправляется, failed -> повтор с backoff
+    до MAX_SEND_ATTEMPTS, sent/unknown/skipped -> автоповтор запрещён.
+    """
     content_sig = compute_content_sig(found.title, found.author_name, found.lessons_text)
     sent_data = load_sent_replacements()
     date_key = found.date_iso
     existing = sent_data.get(date_key)
+    if not isinstance(existing, dict):
+        existing = None
     tg_configured = bool(TG_API and get_tg_chat_id())
+    now_iso = current.isoformat()
+    now_ts = current.timestamp()
 
     # Миграция из старого seen_announcements.json
     if existing is None:
         old_recs = load_old_replacements().get(date_key) or {}
-        for rec in old_recs.values():
-            if not isinstance(rec, dict):
+        for old_rec in old_recs.values():
+            if not isinstance(old_rec, dict):
                 continue
-            if rec.get("vk_status") == "sent" and (rec.get("title") == found.title or rec.get("file_name") == found.file_name):
+            if old_rec.get("vk_status") == "sent" and (
+                old_rec.get("title") == found.title or old_rec.get("file_name") == found.file_name
+            ):
+                sent_at = old_rec.get("first_seen") or now_iso
                 sent_data[date_key] = {
                     "content_sig": content_sig,
+                    "sha256": found.sha256,
+                    "title": found.title,
+                    "announcement_id": found.announcement_id,
+                    "file_name": found.file_name,
+                    "updated_at": now_iso,
+                    "sent_at": sent_at,
+                    "vk_status": "sent",
                     "vk_sent": True,
-                    "tg_sent": tg_configured,
-                    "sent_at": rec.get("first_seen") or current.isoformat(),
+                    "vk_msg_id": old_rec.get("vk_msg_id"),
+                    "vk_sent_at": sent_at,
+                    "vk_attempts": 1,
+                    "tg_status": "sent" if tg_configured else "skipped",
+                    "tg_sent": bool(tg_configured),
+                    "tg_msg_id": old_rec.get("tg_msg_id"),
+                    "tg_sent_at": sent_at if tg_configured else None,
+                    "tg_attempts": 1 if tg_configured else 0,
                 }
                 save_sent_replacements(sent_data)
                 log(f"♻️ Миграция: замена на {found.date_label} уже была отправлена — не дублирую")
                 return False
 
-    changed = existing is not None and existing.get("content_sig") != content_sig
+    unchanged = existing is not None and _same_replacement_content(existing, content_sig, found.sha256)
+    changed = existing is not None and not unchanged
+    state_dirty = False
+
     if existing is None or changed:
-        need_vk, need_tg = True, tg_configured
+        prefix = "🔄 Замена замены!" if changed else "🚨 Вышла новая замена!"
+        previous_sent_at = existing.get("sent_at") if existing else None
+        rec = {
+            "content_sig": content_sig,
+            "sha256": found.sha256,
+            "title": found.title,
+            "announcement_id": found.announcement_id,
+            "file_name": found.file_name,
+            "updated_at": now_iso,
+            "sent_at": previous_sent_at or now_iso,
+        }
+        for platform in PLATFORMS:
+            rec[f"{platform}_status"] = "skipped" if platform == "tg" and not tg_configured else None
+            rec[f"{platform}_attempts"] = 0
+            rec[f"{platform}_next_retry_at"] = None
+            rec[f"{platform}_next_retry_iso"] = None
+            rec[f"{platform}_error"] = ""
+            rec[f"{platform}_sent"] = False
+            rec[f"{platform}_msg_id"] = None
+        work = [("vk", True)] + ([("tg", True)] if tg_configured else [])
+        state_dirty = True
     else:
-        need_vk = not existing.get("vk_sent")
-        need_tg = tg_configured and not existing.get("tg_sent")
-    if not (need_vk or need_tg):
+        prefix = "🚨 Вышла новая замена!"
+        rec = dict(existing)
+        if not rec.get("sha256") and found.sha256:
+            rec["sha256"] = found.sha256
+            state_dirty = True
+        work = []
+        for platform in PLATFORMS:
+            status = _legacy_platform_status(rec, platform)
+            configured = platform == "vk" or tg_configured
+            if not configured:
+                if status == "pending":
+                    rec[f"{platform}_status"] = "unknown"
+                    rec[f"{platform}_error"] = "отправка была прервана (перезапуск)"
+                    rec[f"{platform}_next_retry_at"] = None
+                    rec[f"{platform}_next_retry_iso"] = None
+                    state_dirty = True
+                elif status is None or status == "failed":
+                    rec[f"{platform}_status"] = "skipped"
+                    rec[f"{platform}_next_retry_at"] = None
+                    rec[f"{platform}_next_retry_iso"] = None
+                    state_dirty = True
+                continue
+            if status == "pending":
+                rec[f"{platform}_status"] = "unknown"
+                rec[f"{platform}_error"] = "отправка была прервана до получения ответа (перезапуск)"
+                rec[f"{platform}_next_retry_at"] = None
+                rec[f"{platform}_next_retry_iso"] = None
+                state_dirty = True
+                log(f"⚠️ Замена на {found.date_label}: прошлая отправка ({platform}) не завершилась — считаю статус неизвестным, автоповтор отключён")
+                continue
+            if status in TERMINAL_SEND_STATUSES:
+                if rec.get(f"{platform}_status") != status:
+                    rec[f"{platform}_status"] = status
+                    state_dirty = True
+                continue
+            if status == "failed" and rec.get(f"{platform}_status") != "failed":
+                rec[f"{platform}_status"] = "failed"
+                state_dirty = True
+            attempts = int(rec.get(f"{platform}_attempts") or 0)
+            if attempts >= MAX_SEND_ATTEMPTS:
+                continue
+            next_retry = rec.get(f"{platform}_next_retry_at")
+            if status == "failed" and next_retry:
+                try:
+                    if now_ts < float(next_retry):
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            work.append((platform, True))
+
+    if not work:
+        if state_dirty:
+            sent_data[date_key] = rec
+            save_sent_replacements(sent_data)
         return False
 
-    prefix = "🔄 Замена замены!" if changed else "🚨 Вышла новая замена!"
-    rec = dict(existing or {})
-    rec.update({
-        "content_sig": content_sig,
-        "title": found.title,
-        "announcement_id": found.announcement_id,
-        "file_name": found.file_name,
-        "updated_at": current.isoformat(),
-    })
-    rec.setdefault("sent_at", current.isoformat())
-    if need_vk:
-        rec["vk_sent"] = False
-    if need_tg:
-        rec["tg_sent"] = False
     sent_data[date_key] = rec
     save_sent_replacements(sent_data)
 
@@ -725,18 +951,66 @@ def deliver_replacement(found, current):
     kwargs = dict(prefix=prefix, pin=pin, preloaded_bytes=found.file_bytes,
                   preloaded_text=found.lessons_text, attachment=found.attachment)
 
-    for platform, needed in (("vk", need_vk), ("tg", need_tg)):
-        if not needed:
-            continue
-        if platform == "vk":
-            msg_id = send_ann_to_vk(ann, get_target_peer_id(), **kwargs)
-        else:
-            msg_id = send_ann_to_tg(ann, get_tg_chat_id(), **kwargs)
-        rec[f"{platform}_sent"] = bool(msg_id)
-        rec[f"{platform}_msg_id"] = msg_id
+    for platform, _ in work:
+        attempts = int(rec.get(f"{platform}_attempts") or 0) + 1
+        rec[f"{platform}_attempts"] = attempts
+        rec[f"{platform}_status"] = "pending"
+        rec[f"{platform}_last_attempt_at"] = now_iso
+        rec[f"{platform}_error"] = ""
+        rec[f"{platform}_next_retry_at"] = None
+        rec[f"{platform}_next_retry_iso"] = None
+        rec[f"{platform}_sent"] = False
+        sent_data[date_key] = rec
+        # Фиксируем «отправка начата» до сетевого вызова: при падении процесса
+        # запись останется pending и после перезапуска станет unknown без повтора.
         save_sent_replacements(sent_data)
-        mark = "✅ отправлена" if msg_id else "❌ не отправлена"
-        log(f"Замена на {found.date_label} {mark} ({platform})")
+
+        try:
+            if platform == "vk":
+                result = send_ann_to_vk(ann, get_target_peer_id(), with_result=True, **kwargs)
+            else:
+                result = send_ann_to_tg(ann, get_tg_chat_id(), with_result=True, **kwargs)
+        except Exception as e:
+            err = type(e).__name__ if platform == "tg" else _format_send_error(e)
+            log(f"⚠️ Непредвиденная ошибка отправки ({platform}): {err}")
+            result = DeliveryResult("unknown", None, f"непредвиденная ошибка: {err}")
+
+        if not isinstance(result, DeliveryResult):
+            # Совместимость с переопределёнными/замоканными функциями отправки.
+            result = DeliveryResult("sent", result, "") if result else DeliveryResult("failed", None, "пустой ответ отправки")
+
+        status = result.status
+        rec[f"{platform}_msg_id"] = result.message_id
+        rec[f"{platform}_status"] = status
+        rec[f"{platform}_error"] = result.error or ""
+        if status == "sent":
+            rec[f"{platform}_sent"] = True
+            rec[f"{platform}_sent_at"] = now_iso
+            rec[f"{platform}_next_retry_at"] = None
+            rec[f"{platform}_next_retry_iso"] = None
+            msg_note = "" if result.message_id else " (API подтвердил отправку без message_id)"
+            log(f"Замена на {found.date_label} ✅ отправлена ({platform}){msg_note}")
+        elif status == "unknown":
+            rec[f"{platform}_sent"] = False
+            rec[f"{platform}_next_retry_at"] = None
+            rec[f"{platform}_next_retry_iso"] = None
+            log(f"Замена на {found.date_label} ⚠️ статус отправки неизвестен ({platform}), автоповтор отключён: {result.error}")
+        else:
+            rec[f"{platform}_sent"] = False
+            if attempts >= MAX_SEND_ATTEMPTS:
+                rec[f"{platform}_next_retry_at"] = None
+                rec[f"{platform}_next_retry_iso"] = None
+                rec[f"{platform}_error"] = (result.error + f" (лимит попыток {MAX_SEND_ATTEMPTS} исчерпан)").strip()
+                log(f"Замена на {found.date_label} ❌ не отправлена ({platform}), попытка {attempts}/{MAX_SEND_ATTEMPTS} — лимит исчерпан: {result.error}")
+            else:
+                delay = _retry_delay_seconds(attempts)
+                retry_at = now_ts + delay
+                rec[f"{platform}_next_retry_at"] = retry_at
+                rec[f"{platform}_next_retry_iso"] = datetime.fromtimestamp(retry_at, MSK_TZ).isoformat()
+                log(f"Замена на {found.date_label} ❌ не отправлена ({platform}), попытка {attempts}/{MAX_SEND_ATTEMPTS}, повтор через {delay} сек: {result.error}")
+        sent_data[date_key] = rec
+        save_sent_replacements(sent_data)
+
     return True
 
 def check_new_announcements(force_notify_peer=None):
@@ -1051,6 +1325,7 @@ def handle_vk_forward_command(msg, payload_text):
 # ---------- Мониторинг и планировщик ----------
 def background_monitor():
     log(f"🚀 Фоновый мониторинг NetSchool запущен! Интервал: {CHECK_INTERVAL} сек")
+    log(f"💾 Состояние рассылки замен: {SENT_REPL_FILE}")
     auth_alert_sent = False
     while True:
         try:
@@ -1345,12 +1620,34 @@ def listen_tg_commands():
             log(f"⚠️ Ошибка ТГ-слушателя: {type(e).__name__}")
             time.sleep(10)
 
+def _run_worker(name, target):
+    try:
+        target()
+    except BaseException as e:
+        log(f"❌ Критическая ошибка в потоке {name}: {type(e).__name__}: {e}")
+        traceback.print_exc()
+
+
+def _thread_excepthook(args):
+    log(f"❌ Необработанная ошибка в потоке {args.thread.name if args.thread else '?'}: {args.exc_type.__name__}: {args.exc_value}")
+    traceback.print_exception(args.exc_type, args.exc_value, args.exc_traceback)
+
+
 if __name__ == "__main__":
-    for target in (background_monitor, scheduler_loop, listen_tg_commands):
-        threading.Thread(target=target, daemon=True).start()
+    threading.excepthook = _thread_excepthook
+    for name, target in (
+        ("monitor", background_monitor),
+        ("scheduler", scheduler_loop),
+        ("tg_listener", listen_tg_commands),
+    ):
+        threading.Thread(target=_run_worker, args=(name, target), name=name, daemon=True).start()
     while True:
         try:
             listen_vk_commands()
         except Exception as e:
             log(f"⚠️ Обрыв связи с ВК ({e}), переподключаюсь через 5 сек...")
             time.sleep(5)
+        except BaseException as e:
+            log(f"❌ Критическая ошибка главного потока: {type(e).__name__}: {e}")
+            traceback.print_exc()
+            raise
