@@ -35,13 +35,14 @@ os.makedirs(DATA_DIR, exist_ok=True)
 
 BASE_HOST = "https://giseo.rkomi.ru"
 STATE_FILE = os.path.join(DATA_DIR, "seen_announcements.json")
+SENT_REPL_FILE = os.path.join(DATA_DIR, "sent_replacements.json")
 CHAT_FILE = os.path.join(DATA_DIR, "target_chat.txt")
 TG_CHAT_FILE = os.path.join(DATA_DIR, "tg_chat.txt")
 TG_OFFSET_FILE = os.path.join(DATA_DIR, "tg_offset.txt")
 PIN_FILE = os.path.join(DATA_DIR, "pinned_announcement.json")
 SCHED_STATE_FILE = os.path.join(DATA_DIR, "scheduler_state.json")
 
-CHECK_INTERVAL = 600  # авто-проверка NetSchool не чаще одного раза в 10 минут
+CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "60"))
 START_TIME = time.time()
 LAST_CHECK_STR = "ещё не было"
 
@@ -63,13 +64,7 @@ RELATIVE_DATES = {
     "позавчера": -2,
 }
 WEEKDAY_NAMES = [
-    "понедельник",
-    "вторник",
-    "среда",
-    "четверг",
-    "пятница",
-    "суббота",
-    "воскресенье",
+    "понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"
 ]
 WEEKDAY_ALIASES = {
     "пн": 0, "пон": 0, "понедельник": 0,
@@ -81,13 +76,8 @@ WEEKDAY_ALIASES = {
     "вс": 6, "воскр": 6, "воскресенье": 6,
 }
 WEEKDAY_STEMS = (
-    ("понедельник", 0),
-    ("вторник", 1),
-    ("сред", 2),
-    ("четверг", 3),
-    ("пятниц", 4),
-    ("суббот", 5),
-    ("воскрес", 6),
+    ("понедельник", 0), ("вторник", 1), ("сред", 2),
+    ("четверг", 3), ("пятниц", 4), ("суббот", 5), ("воскрес", 6),
 )
 
 MSK_TZ = ZoneInfo("Europe/Moscow")
@@ -97,19 +87,11 @@ AUTO_UNPIN_TIME = (9, 0)
 MANUAL_REPLACEMENT_CUTOFF_HOUR = 15
 
 REPLACEMENT_COMMANDS = (
-    "замена",
-    "замены",
-    "расписание",
-    "актуальная замена",
-    "актуальные замены",
+    "замена", "замены", "расписание", "актуальная замена", "актуальные замены",
 )
 REPLACEMENT_TODAY_COMMANDS = (
-    "замена сегодня",
-    "замена на сегодня",
-    "замены сегодня",
-    "замены на сегодня",
-    "расписание на сегодня",
-    "актуальная замена сегодня",
+    "замена сегодня", "замена на сегодня", "замены сегодня", "замены на сегодня",
+    "расписание на сегодня", "актуальная замена сегодня",
 )
 
 FILE_LOCK = threading.RLock()
@@ -172,6 +154,20 @@ def safe_filename(name):
     name = name.replace("..", "_").strip() or "file"
     return name[:180]
 
+def normalize_for_sig(value):
+    text = str(value or "").replace("\u00a0", " ")
+    text = text.lower().replace("ё", "е")
+    return re.sub(r"\s+", " ", text).strip()
+
+def compute_content_sig(title, author, lessons_text):
+    raw = "|".join([
+        normalize_for_sig(title),
+        normalize_for_sig(author),
+        normalize_for_sig(lessons_text),
+        f"has10:{1 if normalize_for_sig(lessons_text) else 0}"
+    ])
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
 # ---------- Файлы состояния ----------
 def get_target_peer_id():
     with FILE_LOCK:
@@ -223,7 +219,7 @@ def load_tg_offset():
 def save_tg_offset(offset):
     atomic_write(TG_OFFSET_FILE, str(offset))
 
-# ---------- Состояние рассылки замен ----------
+# ---------- Состояние рассылки замен (v2) ----------
 STATE_VERSION = 2
 MAX_STATE_DATES = 30
 MAX_STATE_ANNOUNCEMENTS = 300
@@ -246,12 +242,10 @@ def _normalize_state_record(date_iso, sha256, raw):
     rec.setdefault("first_seen", "")
     rec.setdefault("updated_at", "")
     rec.setdefault("last_error", "")
-    rec.setdefault("is_update", False)
     return rec
 
 def _migrate_state(raw):
     if isinstance(raw, list):
-        log(f"🔄 Миграция seen_announcements.json (список из {len(raw)} записей) в формат v{STATE_VERSION}")
         return {"version": STATE_VERSION, "announcements": {str(k): "" for k in raw}, "replacements": {}}
     if not isinstance(raw, dict):
         return _empty_state()
@@ -271,7 +265,6 @@ def _migrate_state(raw):
                         bucket[str(sha)] = _normalize_state_record(str(date_iso), str(sha), rec)
                 state["replacements"][str(date_iso)] = bucket
         return state
-    log(f"🔄 Миграция старого формата seen_announcements.json ({len(raw)} записей) в формат v{STATE_VERSION}")
     return {"version": STATE_VERSION, "announcements": {str(k): str(v) for k, v in raw.items()}, "replacements": {}}
 
 def load_state():
@@ -281,8 +274,7 @@ def load_state():
             try:
                 with open(STATE_FILE, "r", encoding="utf-8") as f:
                     raw = json.load(f)
-            except Exception as e:
-                log(f"⚠️ Не удалось прочитать {STATE_FILE}: {e}")
+            except Exception:
                 raw = None
     return _migrate_state(raw)
 
@@ -305,6 +297,26 @@ def save_state(state):
     with FILE_LOCK:
         _prune_state(state)
         atomic_write(STATE_FILE, json.dumps(state, ensure_ascii=False, indent=2))
+
+# ---------- Новый файл отправленных замен по датам ----------
+def load_sent_replacements():
+    with FILE_LOCK:
+        if os.path.exists(SENT_REPL_FILE):
+            try:
+                with open(SENT_REPL_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        return data
+            except Exception:
+                pass
+    return {}
+
+def save_sent_replacements(data):
+    with FILE_LOCK:
+        if isinstance(data, dict) and len(data) > MAX_STATE_DATES:
+            keep = sorted(data.keys())[-MAX_STATE_DATES:]
+            data = {k: data[k] for k in keep}
+        atomic_write(SENT_REPL_FILE, json.dumps(data, ensure_ascii=False, indent=2))
 
 def load_seen():
     state = load_state()
@@ -456,23 +468,19 @@ def upload_bytes_to_vk(peer_id, file_bytes, filename):
         upload_url = vk.photos.getMessagesUploadServer(peer_id=peer_id)["upload_url"]
         resp = requests.post(upload_url, files={"photo": (filename, file_bytes)}, timeout=60).json()
         saved = vk.photos.saveMessagesPhoto(
-            photo=resp["photo"],
-            server=resp["server"],
-            hash=resp["hash"]
+            photo=resp["photo"], server=resp["server"], hash=resp["hash"]
         )[0]
         return f"photo{saved['owner_id']}_{saved['id']}"
-    else:
-        upload_url = vk.docs.getMessagesUploadServer(type="doc", peer_id=peer_id)["upload_url"]
-        resp = requests.post(upload_url, files={"file": (filename, file_bytes)}, timeout=60).json()
-        saved = vk.docs.save(file=resp["file"], title=filename)["doc"]
-        return f"doc{saved['owner_id']}_{saved['id']}"
+    upload_url = vk.docs.getMessagesUploadServer(type="doc", peer_id=peer_id)["upload_url"]
+    resp = requests.post(upload_url, files={"file": (filename, file_bytes)}, timeout=60).json()
+    saved = vk.docs.save(file=resp["file"], title=filename)["doc"]
+    return f"doc{saved['owner_id']}_{saved['id']}"
 
 # ---------- Парсинг замен ----------
 def extract_class_10_from_docx(file_bytes):
     doc = Document(BytesIO(file_bytes))
     results = []
     target_headers = {"10", "10а", "10 а", "10a", "10 a"}
-
     for table in doc.tables:
         rows = table.rows
         for r_idx, row in enumerate(rows):
@@ -482,9 +490,7 @@ def extract_class_10_from_docx(file_bytes):
                     if r_idx + 1 < len(rows) and c_idx < len(rows[r_idx + 1].cells):
                         lessons_text = rows[r_idx + 1].cells[c_idx].text.strip()
                         if lessons_text:
-                            class_label = cell.text.strip()
-                            results.append(f"📚 Класс {class_label}:\n{lessons_text}")
-
+                            results.append(f"📚 Класс {cell.text.strip()}:\n{lessons_text}")
     return "\n\n".join(dict.fromkeys(results))
 
 def extract_day_phrase(title):
@@ -495,7 +501,6 @@ def is_replacement_ann(ann):
     title = (ann.get("title") or "").lower()
     return "замен" in title or "расписан" in title
 
-# ---------- Определение даты замены ----------
 TITLE_PHRASE_RE = re.compile(r"замен\w*\s+уроков", re.IGNORECASE)
 WEEKDAY_RE = re.compile(
     r"(понедельник\w*|вторник\w*|сред\w*|четверг\w*|пятниц\w*|суббот\w*|воскрес\w*)",
@@ -561,31 +566,16 @@ def _parse_dated_label(text, hint, source_where, source_from):
     day, month, year_token = parts
     resolved = _resolve_date(day, month, year_token, hint)
     if resolved is None:
-        log(f"Некорректная дата в {source_where}: «{text}»")
         return None
-    if weekday_idx is not None:
-        if resolved.weekday() != weekday_idx:
-            log(
-                f"❌ День недели не совпадает с датой в {source_where}: «{text}» -> "
-                f"{resolved:%d.%m.%Y} это {WEEKDAY_NAMES[resolved.weekday()]}, "
-                f"а указан {WEEKDAY_NAMES[weekday_idx]}"
-            )
-            return None
-        log(
-            f"📅 Дата из {source_from}: «{text}» -> {resolved:%d.%m.%Y} "
-            f"({WEEKDAY_NAMES[resolved.weekday()]}) — день недели совпадает"
-        )
-    else:
-        log(f"📅 Дата из {source_from} (день недели не указан): «{text}» -> {resolved:%d.%m.%Y}")
+    if weekday_idx is not None and resolved.weekday() != weekday_idx:
+        log(f"❌ День недели не совпадает: «{text}» -> {resolved:%d.%m.%Y}")
+        return None
     return resolved
 
 def parse_replacement_title(title, target_date=None):
     hint = _as_date(target_date) if target_date is not None else now_msk().date()
     text = _normalize_text(title)
-    if not text:
-        return None
-    if not TITLE_PHRASE_RE.search(text):
-        log(f"Заголовок не содержит фразы «замена уроков»: «{title}»")
+    if not text or not TITLE_PHRASE_RE.search(text):
         return None
     return _parse_dated_label(text, hint, "заголовке", "заголовка")
 
@@ -596,11 +586,9 @@ def parse_replacement_filename(filename, target_date=None):
         return None
     stem, ext = os.path.splitext(name)
     if ext.lower() != ".docx":
-        log(f"Вложение не DOCX, дату из имени не беру: «{name}»")
         return None
     text = _normalize_text(stem)
     if "замен" not in text:
-        log(f"Имя файла не похоже на замену: «{name}»")
         return None
     return _parse_dated_label(text, hint, "имени файла", "имени файла")
 
@@ -612,14 +600,10 @@ def get_replacement_target_date(now=None):
         current = current.astimezone(MSK_TZ)
         today = current.date()
         hour = current.hour
-    elif isinstance(current, date):
+    else:
         today = current
         hour = 0
-    else:
-        raise TypeError(f"Ожидалась дата/время, получено: {type(current).__name__}")
-    if hour >= MANUAL_REPLACEMENT_CUTOFF_HOUR:
-        return today + timedelta(days=1)
-    return today
+    return today + timedelta(days=1) if hour >= MANUAL_REPLACEMENT_CUTOFF_HOUR else today
 
 def resolve_manual_replacement_date(explicit_today=False, now=None):
     current = now or now_msk()
@@ -647,6 +631,7 @@ class FoundReplacement:
     replacement_date: date
     announcement_id: str
     title: str
+    author_name: str
     attachment_id: str
     file_name: str
     sha256: str
@@ -678,118 +663,60 @@ def download_attachment(attachment_id, timeout=30):
     except Exception as e:
         raise ReplacementLookupError(f"ошибка скачивания вложения {attachment_id}: {e}")
     if resp.status_code != 200:
-        raise ReplacementLookupError(
-            f"NetSchool вернул HTTP {resp.status_code} для вложения {attachment_id}"
-        )
+        raise ReplacementLookupError(f"NetSchool вернул HTTP {resp.status_code} для вложения {attachment_id}")
     return resp.content
 
 def find_replacement_in_announcement(ann, target_date):
     target = _as_date(target_date)
     if not is_replacement_ann(ann):
         return None
-
     ann_id = str(ann.get("announcementId", ""))
     title = (ann.get("title") or "").strip()
-    log(f"Объявление {ann_id}: заголовок «{title}»")
-
+    author_name = ann.get("author", {}).get("name", "Администрация")
     title_date = parse_replacement_title(title, target)
     if title_date is not None and title_date != target:
-        log(
-            f"⏭ Объявление {ann_id}: дата из заголовка {title_date:%d.%m.%Y} "
-            f"не равна целевой {target:%d.%m.%Y} — пропуск"
-        )
         return None
-
     docx_atts = [
         a for a in (ann.get("attachments") or [])
         if (a.get("fileName") or "").lower().endswith(".docx")
     ]
     if not docx_atts:
-        log(f"⏭ Объявление {ann_id}: DOCX-вложений нет — пропуск")
         return None
-
-    dated = []
-    undated = []
+    dated, undated = [], []
     for att in docx_atts:
-        fname = att.get("fileName") or ""
-        log(f"Объявление {ann_id}: проверяю вложение «{fname}» (id {att.get('attachmentId')})")
-        parsed = parse_replacement_filename(fname, target)
+        parsed = parse_replacement_filename(att.get("fileName") or "", target)
         if parsed is None:
             undated.append(att)
         else:
             dated.append((att, parsed))
-
     matching = [(a, d) for a, d in dated if d == target]
     conflicting = [(a, d) for a, d in dated if d != target]
-
-    chosen = None
-    source = None
+    chosen, source = None, None
     if matching:
         chosen = matching[0][0]
         source = "title+filename" if title_date else "filename"
-        if conflicting:
-            log(
-                f"⚠️ Объявление {ann_id}: у части вложений другая дата "
-                f"({', '.join(f'{d:%d.%m.%Y}' for _, d in conflicting)}), "
-                f"выбрано вложение с датой {target:%d.%m.%Y}: «{chosen.get('fileName')}»"
-            )
     elif conflicting:
-        log(
-            f"⚠️ Конфликт дат в объявлении {ann_id}: заголовок "
-            f"{f'{title_date:%d.%m.%Y}' if title_date else 'без даты'}, "
-            f"вложения: {', '.join(f'{d:%d.%m.%Y}' for _, d in conflicting)}; "
-            f"целевая дата {target:%d.%m.%Y} — не отправляю"
-        )
         return None
     elif title_date == target and len(docx_atts) == 1:
         chosen = docx_atts[0]
         source = "title"
-        log(
-            f"Объявление {ann_id}: в имени файла «{chosen.get('fileName')}» нет даты, "
-            f"беру дату из заголовка {title_date:%d.%m.%Y} (DOCX один)"
-        )
-    elif title_date == target:
-        log(
-            f"⚠️ Объявление {ann_id}: дата в заголовке {title_date:%d.%m.%Y}, но в объявлении "
-            f"{len(docx_atts)} DOCX без даты в имени — однозначно выбрать нельзя, не отправляю"
-        )
+    elif title_date == target and len(docx_atts) > 1:
         return None
     else:
-        reason = "несколько DOCX без даты" if len(docx_atts) > 1 else "дата не найдена"
-        log(f"⏭ Объявление {ann_id}: не удалось определить дату замены ({reason}) — пропуск")
         return None
-
     att_id = str(chosen.get("attachmentId") or "")
     file_name = chosen.get("fileName") or "zamena.docx"
     if not att_id:
-        log(f"⚠️ Объявление {ann_id}: у выбранного вложения нет attachmentId — пропуск")
         return None
-
     content = download_attachment(att_id)
-    try:
-        lessons_text = extract_class_10_from_docx(content)
-    except Exception as e:
-        raise ReplacementLookupError(
-            f"не удалось разобрать DOCX «{file_name}» (id {att_id}): {e}"
-        )
+    lessons_text = extract_class_10_from_docx(content)
     digest = hashlib.sha256(content).hexdigest()
-    log(
-        f"✅ Выбрано вложение «{file_name}» (id {att_id}) объявления {ann_id}, "
-        f"дата {target:%d.%m.%Y}, источник: {source}, sha256={digest}"
-    )
+    log(f"✅ Найдена замена {target:%d.%m.%Y}: объявление {ann_id}, файл «{file_name}», sha256={digest[:16]}…")
     return FoundReplacement(
-        replacement_date=target,
-        announcement_id=ann_id,
-        title=title,
-        attachment_id=att_id,
-        file_name=file_name,
-        sha256=digest,
-        download_url=f"{BASE_HOST}/api/mobile/attachments/{att_id}",
-        date_source=source,
-        lessons_text=lessons_text,
-        file_bytes=content,
-        announcement=ann,
-        attachment=chosen,
+        replacement_date=target, announcement_id=ann_id, title=title, author_name=author_name,
+        attachment_id=att_id, file_name=file_name, sha256=digest,
+        download_url=f"{BASE_HOST}/api/mobile/attachments/{att_id}", date_source=source,
+        lessons_text=lessons_text, file_bytes=content, announcement=ann, attachment=chosen,
     )
 
 def find_replacement_for_date(target_date, announcements=None):
@@ -799,90 +726,54 @@ def find_replacement_for_date(target_date, announcements=None):
     for ann in anns:
         found = find_replacement_in_announcement(ann, target)
         if found is not None:
-            log(
-                f"🎯 Найдена замена на {found.date_label}: объявление {found.announcement_id}, "
-                f"файл «{found.file_name}», sha256={found.sha256[:16]}…"
-            )
             return found
     log(f"📭 Замена на {target:%d.%m.%Y} не найдена")
     return None
-
-def compute_ann_signature(ann, file_bytes=None):
-    parts = [
-        str(ann.get("announcementId", "")),
-        str(ann.get("title", "")),
-        str((ann.get("author") or {}).get("name", ""))
-    ]
-    for att in ann.get("attachments") or []:
-        parts.append(f"{att.get('attachmentId')}:{att.get('fileName')}")
-    if file_bytes is not None:
-        parts.append(hashlib.sha256(file_bytes).hexdigest())
-    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
 def build_ann_text(ann, prefix="🔔", preloaded_bytes=None, attachment=None, preloaded_text=None):
     title = (ann.get("title") or "Замена уроков").strip()
     author_name = ann.get("author", {}).get("name", "Администрация")
     attachments = ann.get("attachments") or []
-
-    parsed_lessons = ""
+    parsed_lessons = preloaded_text or ""
     download_failed = False
-
-    if preloaded_text is not None:
-        parsed_lessons = preloaded_text
-    elif attachment or attachments:
+    if not parsed_lessons and (attachment or attachments):
         att = attachment or attachments[0]
         att_id = att.get("attachmentId")
         file_name = att.get("fileName") or "zamena.docx"
-        dl_url = f"{BASE_HOST}/api/mobile/attachments/{att_id}"
         try:
             if preloaded_bytes is not None:
-                content = preloaded_bytes
-                ok = True
+                content, ok = preloaded_bytes, True
             else:
-                dl_resp = ns_get(dl_url, timeout=30)
-                ok = dl_resp.status_code == 200
-                content = dl_resp.content if ok else b""
-            if ok:
-                if file_name.lower().endswith(".docx"):
-                    parsed_lessons = extract_class_10_from_docx(content)
-            else:
+                r = ns_get(f"{BASE_HOST}/api/mobile/attachments/{att_id}", timeout=30)
+                ok = r.status_code == 200
+                content = r.content if ok else b""
+            if ok and file_name.lower().endswith(".docx"):
+                parsed_lessons = extract_class_10_from_docx(content)
+            elif not ok:
                 download_failed = True
-        except Exception as e:
+        except Exception:
             download_failed = True
-            print(f"⚠️ Ошибка скачивания файла: {e}", flush=True)
-
     day_phrase = extract_day_phrase(title)
-
     if download_failed:
         return f"{prefix} {title}\n👤 {author_name}\n\n⚠️ Не удалось скачать файл с заменами. Попробуй через минуту."
-    elif parsed_lessons:
+    if parsed_lessons:
         return f"{prefix} {title}\n👤 {author_name}\n\n{parsed_lessons}"
-    else:
-        return f"{prefix} {title}\n👤 {author_name}\n\n✅ Замены {day_phrase} для 10/10а класса нету."
+    return f"{prefix} {title}\n👤 {author_name}\n\n✅ Замены {day_phrase} для 10/10а класса нету."
 
-def send_ann_to_vk(ann, peer_id, prefix="🔔", pin=False, preloaded_bytes=None, attachment=None,
-                   preloaded_text=None):
-    msg_text = build_ann_text(
-        ann, prefix=prefix, preloaded_bytes=preloaded_bytes,
-        attachment=attachment, preloaded_text=preloaded_text
-    )
+def send_ann_to_vk(ann, peer_id, prefix="🔔", pin=False, preloaded_bytes=None, attachment=None, preloaded_text=None):
+    msg_text = build_ann_text(ann, prefix=prefix, preloaded_bytes=preloaded_bytes, attachment=attachment, preloaded_text=preloaded_text)
     if pin:
         msg_id = send_and_pin_vk_message(peer_id, msg_text)
         if msg_id:
             update_pin_state(vk_peer=peer_id, vk_msg=msg_id)
-    else:
-        msg_id = send_vk_message(peer_id, msg_text)
-    return msg_id
+        return msg_id
+    return send_vk_message(peer_id, msg_text)
 
-def send_ann_to_tg(ann, chat_id=None, prefix="🔔", pin=False, preloaded_bytes=None, attachment=None,
-                   preloaded_text=None):
+def send_ann_to_tg(ann, chat_id=None, prefix="🔔", pin=False, preloaded_bytes=None, attachment=None, preloaded_text=None):
     cid = chat_id or get_tg_chat_id()
     if not (TG_API and cid):
         return None
-    msg_text = build_ann_text(
-        ann, prefix=prefix, preloaded_bytes=preloaded_bytes,
-        attachment=attachment, preloaded_text=preloaded_text
-    )
+    msg_text = build_ann_text(ann, prefix=prefix, preloaded_bytes=preloaded_bytes, attachment=attachment, preloaded_text=preloaded_text)
     msg_id = tg_send_text(msg_text, chat_id=cid)
     if pin and msg_id:
         old = load_pinned_info()
@@ -897,17 +788,11 @@ def process_and_send_ann(ann, peer_id=None, prefix="🔔", pin=False, to_tg=True
     target_vk = peer_id if peer_id is not None else get_target_peer_id()
     results = {"vk": None, "tg": None}
     if to_vk:
-        results["vk"] = send_ann_to_vk(
-            ann, target_vk, prefix=prefix, pin=pin,
-            preloaded_bytes=preloaded_bytes, attachment=attachment, preloaded_text=preloaded_text
-        )
+        results["vk"] = send_ann_to_vk(ann, target_vk, prefix=prefix, pin=pin, preloaded_bytes=preloaded_bytes, attachment=attachment, preloaded_text=preloaded_text)
         if on_platform_sent:
             on_platform_sent("vk", results["vk"])
     if to_tg and TG_API and get_tg_chat_id():
-        results["tg"] = send_ann_to_tg(
-            ann, get_tg_chat_id(), prefix=prefix, pin=pin,
-            preloaded_bytes=preloaded_bytes, attachment=attachment, preloaded_text=preloaded_text
-        )
+        results["tg"] = send_ann_to_tg(ann, get_tg_chat_id(), prefix=prefix, pin=pin, preloaded_bytes=preloaded_bytes, attachment=attachment, preloaded_text=preloaded_text)
         if on_platform_sent:
             on_platform_sent("tg", results["tg"])
     return results
@@ -918,160 +803,151 @@ def fetch_sorted_announcements():
     resp.raise_for_status()
     return sorted(resp.json(), key=lambda x: int(x.get("announcementId", 0)), reverse=True)
 
-def _overall_status(record):
-    statuses = [record.get("vk_status"), record.get("tg_status")]
-    if all(s in ("sent", "skipped") for s in statuses):
-        return "sent"
-    if any(s == "sent" for s in statuses):
-        return "partial"
-    if all(s == "failed" for s in statuses):
-        return "failed"
-    return "pending"
-
-def _coerce_msk_datetime(value):
-    current = value or now_msk()
-    if not isinstance(current, datetime):
-        current = datetime.combine(current, datetime.min.time(), tzinfo=MSK_TZ)
-    if current.tzinfo is None:
-        current = current.replace(tzinfo=MSK_TZ)
-    return current.astimezone(MSK_TZ)
-
 def check_new_announcements(force_notify_peer=None, now=None):
     with CHECK_LOCK:
         global LAST_CHECK_STR
-        current = _coerce_msk_datetime(now)
+        current = now or now_msk()
+        if not isinstance(current, datetime):
+            current = datetime.combine(current, datetime.min.time(), tzinfo=MSK_TZ)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=MSK_TZ)
+        current = current.astimezone(MSK_TZ)
         tomorrow = current.date() + timedelta(days=1)
         LAST_CHECK_STR = current.strftime("%d.%m %H:%M:%S")
 
-        log(
-            f"🔍 Проверка NetSchool: сейчас {current:%d.%m.%Y %H:%M:%S} MSK, "
-            f"цель авто-рассылки {tomorrow:%d.%m.%Y}"
-        )
-
-        state = load_state()
+        log(f"🔍 Проверка NetSchool: сейчас {current:%d.%m.%Y %H:%M:%S} MSK, цель авто-рассылки {tomorrow:%d.%m.%Y}")
         announcements = fetch_sorted_announcements()
-        log(f"Получено объявлений: {len(announcements)}")
 
-        state_changed = False
-        for ann in announcements:
-            if is_replacement_ann(ann):
-                continue
-            ann_id = str(ann.get("announcementId"))
-            sig = compute_ann_signature(ann)
-            if state["announcements"].get(ann_id) != sig:
-                state["announcements"][ann_id] = sig
-                state_changed = True
-
-        tg_configured = bool(TG_API and get_tg_chat_id())
-
-        # Ищем ТОЛЬКО самое свежее подходящее объявление на завтра.
+        # Ищем строго одну самую свежую замену на ЗАВТРА
         found = None
-        for ann in announcements:  # новые первыми
+        for ann in announcements:
             if not is_replacement_ann(ann):
                 continue
-            ann_id = str(ann.get("announcementId"))
-            title = (ann.get("title") or "").strip()
-            log(f"Объявление {ann_id}: «{title}», вложений: {len(ann.get('attachments') or [])}")
             try:
                 candidate = find_replacement_in_announcement(ann, tomorrow)
             except ReplacementLookupError as e:
-                log(
-                    f"⚠️ Объявление {ann_id}: {e}; файл не отмечен обработанным, "
-                    f"повторю на следующей проверке"
-                )
-                # Не идём к более старым версиям, чтобы не прислать устаревшую замену
+                log(f"⚠️ Объявление {ann.get('announcementId')}: {e}; повторю позже")
                 break
             if candidate is not None:
                 found = candidate
-                break  # берём только самое свежее объявление/версию
+                break
 
         if found is None:
-            if state_changed:
-                save_state(state)
             if force_notify_peer:
                 send_vk_message(force_notify_peer, "✅ Новых замен в NetSchool пока нет.")
             return False
 
-        records = state["replacements"].setdefault(found.date_iso, {})
-        prev_record = records.get(found.sha256)
-        had_previous = bool(records)
-        is_update = had_previous and prev_record is None
+        content_sig = compute_content_sig(found.title, found.author_name, found.lessons_text)
+        sent_data = load_sent_replacements()
+        date_key = found.date_iso
+        existing = sent_data.get(date_key)
 
-        vk_done = bool(prev_record) and prev_record.get("vk_status") == "sent"
-        tg_done = (not tg_configured) or (
-            bool(prev_record) and prev_record.get("tg_status") in ("sent", "skipped")
-        )
+        # Миграция из старого seen_announcements.json, чтобы после обновления не прислать ту же замену ещё раз
+        if existing is None:
+            old_state = load_state()
+            old_recs = (old_state.get("replacements") or {}).get(date_key) or {}
+            for sha, rec in old_recs.items():
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("vk_status") == "sent" and (rec.get("title") == found.title or rec.get("file_name") == found.file_name):
+                    existing = {
+                        "content_sig": content_sig,
+                        "lessons_sig": normalize_for_sig(found.lessons_text),
+                        "title": found.title,
+                        "author": found.author_name,
+                        "announcement_id": found.announcement_id,
+                        "attachment_id": found.attachment_id,
+                        "file_name": found.file_name,
+                        "vk_sent": True,
+                        "vk_msg_id": None,
+                        "tg_sent": bool(TG_API and get_tg_chat_id()),
+                        "tg_msg_id": None,
+                        "sent_at": rec.get("first_seen") or current.isoformat(),
+                        "updated_at": current.isoformat(),
+                        "is_update_sent": False,
+                    }
+                    sent_data[date_key] = existing
+                    save_sent_replacements(sent_data)
+                    log(f"♻️ Миграция: замена на {found.date_label} уже была отправлена ранее — не дублирую")
+                    break
 
-        if vk_done and tg_done:
-            log(
-                f"↩️ Замена на {found.date_label} (sha256={found.sha256[:16]}…) "
-                f"уже отправлена — пропуск"
-            )
-            if state_changed:
-                save_state(state)
-            if force_notify_peer:
-                send_vk_message(force_notify_peer, "✅ Новых замен в NetSchool пока нет.")
-            return False
+        tg_configured = bool(TG_API and get_tg_chat_id())
 
-        if prev_record is None:
-            record = _normalize_state_record(found.date_iso, found.sha256, {})
-            record["is_update"] = is_update
-            record["first_seen"] = current.isoformat()
-            # Оставляем только актуальную версию для этой даты
-            records.clear()
-            records[found.sha256] = record
+        if existing is not None and existing.get("content_sig") == content_sig:
+            vk_done = bool(existing.get("vk_sent"))
+            tg_done = (not tg_configured) or bool(existing.get("tg_sent"))
+            if vk_done and tg_done:
+                log(f"↩️ Замена на {found.date_label} уже отправлена (ВК+ТГ), контент не изменился — пропуск")
+                if force_notify_peer:
+                    send_vk_message(force_notify_peer, "✅ Новых замен в NetSchool пока нет.")
+                return False
+            # Если ВК уже отправлено, но ТГ не отправлено — отправим ТОЛЬКО ТГ, ВК не дублируем
+            is_update = False
+            prefix = "🚨 Вышла новая замена!"
+            need_vk = not vk_done
+            need_tg = tg_configured and not tg_done
+        elif existing is not None and existing.get("content_sig") != content_sig:
+            # Текст замены реально изменился — «замена замены»
+            is_update = True
+            prefix = "🔄 Замена замены!"
+            need_vk = True
+            need_tg = tg_configured
+            log(f"🔄 Замена на {found.date_label} изменилась (content_sig изменился) — отправляю обновление")
         else:
-            record = prev_record
+            is_update = False
+            prefix = "🚨 Вышла новая замена!"
+            need_vk = True
+            need_tg = tg_configured
 
-        record.update({
+        rec = existing if existing is not None else {}
+        rec.update({
+            "content_sig": content_sig,
+            "lessons_sig": normalize_for_sig(found.lessons_text),
+            "title": found.title,
+            "author": found.author_name,
             "announcement_id": found.announcement_id,
             "attachment_id": found.attachment_id,
             "file_name": found.file_name,
-            "title": found.title,
-            "date_source": found.date_source,
             "updated_at": current.isoformat(),
+            "is_update_sent": is_update,
         })
-        if not tg_configured:
-            record["tg_status"] = "skipped"
-        record["status"] = _overall_status(record)
-        save_state(state)
+        if "sent_at" not in rec:
+            rec["sent_at"] = current.isoformat()
+        if need_vk:
+            rec["vk_sent"] = False
+        if need_tg:
+            rec["tg_sent"] = False
+        sent_data[date_key] = rec
+        save_sent_replacements(sent_data)
 
-        prefix = "🔄 Замена обновлена!" if record.get("is_update") else "🚨 Вышла новая замена!"
-
-        def on_platform_sent(platform, msg_id, record=record, found=found, state=state, current=current):
+        def on_platform_sent(platform, msg_id):
             platform_name = "ВК" if platform == "vk" else "Telegram"
-            record[f"{platform}_status"] = "sent" if msg_id else "failed"
-            if msg_id:
-                record["last_error"] = ""
-                log(
-                    f"✅ Замена на {found.date_label} отправлена в {platform_name} "
-                    f"(msg_id={msg_id}, sha256={found.sha256[:16]}…)"
-                )
+            if platform == "vk":
+                rec["vk_sent"] = bool(msg_id)
+                rec["vk_msg_id"] = msg_id
             else:
-                record["last_error"] = f"не удалось отправить в {platform_name}"
-                log(
-                    f"❌ Ошибка отправки замены на {found.date_label} в {platform_name} "
-                    f"(sha256={found.sha256[:16]}…)"
-                )
-            record["status"] = _overall_status(record)
-            record["updated_at"] = current.isoformat()
-            save_state(state)
+                rec["tg_sent"] = bool(msg_id)
+                rec["tg_msg_id"] = msg_id
+            rec["updated_at"] = now_msk().isoformat()
+            sent_data[date_key] = rec
+            save_sent_replacements(sent_data)
+            if msg_id:
+                log(f"✅ Замена на {found.date_label} отправлена в {platform_name} (msg_id={msg_id})")
+            else:
+                log(f"❌ Ошибка отправки замены на {found.date_label} в {platform_name}")
 
         process_and_send_ann(
             replacement_announcement(found),
             peer_id=None,
             prefix=prefix,
             pin=True,
-            to_vk=not vk_done,
-            to_tg=tg_configured and not tg_done,
+            to_vk=need_vk,
+            to_tg=need_tg,
             preloaded_bytes=found.file_bytes,
             preloaded_text=found.lessons_text,
             attachment=found.attachment,
             on_platform_sent=on_platform_sent,
         )
-
-        if state_changed:
-            save_state(state)
         return True
 
 # ---------- ДЗ ----------
@@ -1111,7 +987,6 @@ def build_homework_data(target_date, vk_peer_id=None, upload_to_vk=False, note=N
     cm_resp = ns_get(cm_url, timeout=30)
     cm_resp.raise_for_status()
     lessons = cm_resp.json()
-
     if not lessons:
         return f"📭 {weekday}, {display_date}{note_suffix}\n\nУроков в расписании нет (выходной или каникулы).", [], []
 
@@ -1133,31 +1008,25 @@ def build_homework_data(target_date, vk_peer_id=None, upload_to_vk=False, note=N
             cm_id = item.get("classmeetingId")
             assignments_by_cm.setdefault(cm_id, []).append(item)
 
-    with_hw = []
-    without_hw = []
-    vk_attachments = []
-    tg_files = []
+    with_hw, without_hw = [], []
+    vk_attachments, tg_files = [], []
     att_counter = 0
 
     for lesson in lessons:
         subj = (lesson.get("subjectName") or "Предмет").strip()
         cm_id = lesson.get("classmeetingId")
         lesson_tasks = assignments_by_cm.get(cm_id, [])
-
-        valid_tasks = []
-        lesson_atts = []
+        valid_tasks, lesson_atts = [], []
 
         for item in lesson_tasks:
             name = (item.get("assignmentName") or "").strip()
             desc = (item.get("description") or "").strip()
             has_att = item.get("attachmentsExists", False)
             aid = item.get("assignmentId")
-
             if name and name.lower() not in ["не задано", "не предусмотрено"]:
                 task_lines = [name]
                 if desc and desc != name:
                     task_lines.append(desc)
-
                 if has_att and aid:
                     files = get_assignment_attachments(aid)
                     if files:
@@ -1172,7 +1041,6 @@ def build_homework_data(target_date, vk_peer_id=None, upload_to_vk=False, note=N
                                 tg_files.append((f"{subj}_{fname}", fbytes))
                             except Exception as e:
                                 print(f"⚠️ Ошибка загрузки файла ДЗ в ВК: {e}", flush=True)
-
                 valid_tasks.append("\n   ".join(task_lines))
 
         if valid_tasks:
@@ -1184,24 +1052,17 @@ def build_homework_data(target_date, vk_peer_id=None, upload_to_vk=False, note=N
             without_hw.append(subj)
 
     header = f"📚 Домашнее задание\n🗓 {weekday}, {display_date}{note_suffix}"
-
     if not with_hw:
         msg_text = f"{header}\n\n✅ Домашнего задания нет ни по одному предмету."
     else:
-        parts = [header, "", "— Домашнее задание —", ""]
-        parts.append("\n\n".join(with_hw))
+        parts = [header, "", "— Домашнее задание —", "", "\n\n".join(with_hw)]
         if without_hw:
-            parts.append("")
-            parts.append("— Без ДЗ —")
-            parts.append(", ".join(without_hw))
+            parts.extend(["", "— Без ДЗ —", ", ".join(without_hw)])
         msg_text = "\n".join(parts)
-
     return msg_text, vk_attachments, tg_files
 
 def fetch_and_send_homework(peer_id, target_date, to_tg=False, note=None):
-    msg_text, vk_attachments, tg_files = build_homework_data(
-        target_date, vk_peer_id=peer_id, upload_to_vk=True, note=note
-    )
+    msg_text, vk_attachments, tg_files = build_homework_data(target_date, vk_peer_id=peer_id, upload_to_vk=True, note=note)
     send_vk_message(peer_id, msg_text, attachments=vk_attachments[:10])
     if to_tg and TG_API and get_tg_chat_id():
         tg_send_text(msg_text)
@@ -1209,9 +1070,7 @@ def fetch_and_send_homework(peer_id, target_date, to_tg=False, note=None):
             tg_send_file(fbytes, fname)
 
 def send_homework_to_tg(chat_id, target_date, note=None):
-    msg_text, _, tg_files = build_homework_data(
-        target_date, vk_peer_id=None, upload_to_vk=False, note=note
-    )
+    msg_text, _, tg_files = build_homework_data(target_date, vk_peer_id=None, upload_to_vk=False, note=note)
     tg_send_text(msg_text, chat_id=chat_id)
     for fname, fbytes in tg_files[:10]:
         try:
@@ -1236,31 +1095,25 @@ def make_date_label(target_date, note=None):
 def resolve_date_expr(expr, today=None, default_offset=1, command_hint="дз"):
     today = today or datetime.now(MSK_TZ).date()
     expr = normalize_date_expr(expr)
-
     if not expr:
         return today + timedelta(days=default_offset), None
-
     if expr in RELATIVE_DATES:
         return today + timedelta(days=RELATIVE_DATES[expr]), None
-
     weekday_idx = WEEKDAY_ALIASES.get(expr)
     if weekday_idx is None:
         for stem, idx in WEEKDAY_STEMS:
             if expr.startswith(stem):
                 weekday_idx = idx
                 break
-
     if weekday_idx is not None:
         monday = today - timedelta(days=today.weekday())
         return monday + timedelta(days=weekday_idx), "текущей недели"
-
     m = re.fullmatch(r"(\d{1,2})(?:[./-](\d{1,2})(?:[./-](\d{2,4}))?)?", expr)
     if not m:
         raise ValueError(
             f"Не понял дату. Примеры: {command_hint} 15.12, {command_hint} 15.12.2026, "
             f"{command_hint} на понедельник, {command_hint} послезавтра."
         )
-
     day = int(m.group(1))
     month = int(m.group(2)) if m.group(2) else today.month
     if m.group(3):
@@ -1269,7 +1122,6 @@ def resolve_date_expr(expr, today=None, default_offset=1, command_hint="дз"):
             year += 2000
     else:
         year = today.year
-
     try:
         return date(year, month, day), None
     except ValueError:
@@ -1292,7 +1144,6 @@ def handle_homework_request(peer_id, expr):
     except ValueError as e:
         send_vk_message(peer_id, f"❌ {e}")
         return
-
     date_label = make_date_label(target_date, note)
     send_vk_message(peer_id, f"⏳ Получаю домашнее задание на {date_label}...")
     try:
@@ -1306,9 +1157,7 @@ def count_lessons_from_text(text):
     if not lines:
         return 0
     nums = [l for l in lines if re.match(r'^\d+[\s.)-]', l)]
-    if nums:
-        return len(nums)
-    return len([l for l in lines if not l.startswith("📚")])
+    return len(nums) if nums else len([l for l in lines if not l.startswith("📚")])
 
 def is_three_lessons_today():
     try:
@@ -1323,8 +1172,8 @@ def is_three_lessons_today():
         cm_resp = ns_get(cm_url, timeout=30)
         if cm_resp.status_code == 200:
             return len(cm_resp.json()) == 3
-    except Exception as e:
-        print(f"⚠️ Ошибка проверки расписания: {e}", flush=True)
+    except Exception:
+        pass
     return False
 
 # ---------- Пересылка ВК -> ТГ ----------
@@ -1345,7 +1194,6 @@ def forward_vk_to_tg(msg):
     text = (msg.get("text") or "").strip()
     atts = msg.get("attachments") or []
     sent_something = False
-    sent_photo = False
     for att in atts:
         if att.get("type") == "photo":
             sizes = (att.get("photo") or {}).get("sizes") or []
@@ -1360,7 +1208,6 @@ def forward_vk_to_tg(msg):
                             timeout=25
                         ).json()
                         if resp.get("ok"):
-                            sent_photo = True
                             sent_something = True
                             text = ""
                     except Exception:
@@ -1369,8 +1216,7 @@ def forward_vk_to_tg(msg):
     for att in atts:
         t = att.get("type")
         if t == "doc":
-            doc = att.get("doc") or {}
-            extras.append(f"📎 {doc.get('title', 'Документ')}")
+            extras.append(f"📎 {(att.get('doc') or {}).get('title', 'Документ')}")
         elif t == "audio":
             extras.append("🎵 Аудио")
         elif t == "video":
@@ -1380,8 +1226,7 @@ def forward_vk_to_tg(msg):
     if extras:
         text = (text + "\n" if text else "") + " ".join(extras)
     if text:
-        result = tg_send_text(f"💬 Из ВК | {sender}:\n{text}", chat_id=tg_cid)
-        if result is not None:
+        if tg_send_text(f"💬 Из ВК | {sender}:\n{text}", chat_id=tg_cid) is not None:
             sent_something = True
     return sent_something
 
@@ -1411,10 +1256,7 @@ def handle_vk_forward_command(msg, payload_text):
 
 # ---------- Мониторинг и планировщик ----------
 def background_monitor():
-    print(
-        f"🚀 Фоновый мониторинг NetSchool запущен! Интервал проверки: {CHECK_INTERVAL} сек",
-        flush=True,
-    )
+    print(f"🚀 Фоновый мониторинг NetSchool запущен! Интервал: {CHECK_INTERVAL} сек", flush=True)
     while True:
         try:
             check_new_announcements()
@@ -1453,7 +1295,7 @@ def scheduler_loop():
                     text = "⏰ Сегодня всего 3 урока! Скоро будем кушать — приятного аппетита! 🍽"
                     send_vk_message(get_target_peer_id(), text)
                     tg_send_text(text)
-                    print("🍽 Отправил напоминание про 3 урока и приятного аппетита", flush=True)
+                    print("🍽 Отправил напоминание про 3 урока", flush=True)
                 state["three_lessons_checked"] = today
                 changed = True
 
@@ -1497,15 +1339,11 @@ def can_bind_tg(user_id, chat_id):
 def handle_manual_replacement_request(send_text, clean_cmd, send_found):
     explicit_today = is_replacement_today_command(clean_cmd)
     target = resolve_manual_replacement_date(explicit_today=explicit_today)
-    log(
-        f"📨 Ручной запрос «{clean_cmd}»: целевая дата {target:%d.%m.%Y} "
-        f"(сейчас {now_msk():%d.%m.%Y %H:%M:%S} MSK, явно сегодня: {explicit_today})"
-    )
+    log(f"📨 Ручной запрос «{clean_cmd}»: целевая дата {target:%d.%m.%Y}")
     send_text(f"⏳ Ищу замену на {target:%d.%m.%Y}...")
     try:
         found = find_replacement_for_date(target)
     except ReplacementLookupError as e:
-        log(f"❌ Ручной поиск на {target:%d.%m.%Y}: {e}")
         send_text(f"❌ Ошибка получения замены: {e}")
         return
     if found:
@@ -1513,16 +1351,14 @@ def handle_manual_replacement_request(send_text, clean_cmd, send_found):
     else:
         send_text(f"📭 Замена на {target:%d.%m.%Y} пока не опубликована.")
 
-# ---------- ВК-команды + пересылка ВК->ТГ ----------
+# ---------- ВК-команды ----------
 def listen_vk_commands():
     group_id = vk.groups.getById()[0]["id"]
     longpoll = VkBotLongPoll(vk_session, group_id)
     print("💬 Слушатель команд ВК запущен!", flush=True)
-
     for event in longpoll.listen():
         if event.type != VkBotEventType.MESSAGE_NEW:
             continue
-
         msg = event.object.message
         peer_id = msg.get("peer_id")
         from_id = msg.get("from_id")
@@ -1539,13 +1375,7 @@ def listen_vk_commands():
             or is_replacement_command(clean_cmd)
         )
 
-        # Авто-пересылка обычных сообщений ВК -> ТГ ТОЛЬКО из привязанного чата
-        if (
-            peer_id == get_target_peer_id()
-            and not is_from_bot
-            and not is_cmd
-            and not raw_text.startswith("/")
-        ):
+        if peer_id == get_target_peer_id() and not is_from_bot and not is_cmd and not raw_text.startswith("/"):
             try:
                 forward_vk_to_tg(msg)
             except Exception as e:
@@ -1557,13 +1387,9 @@ def listen_vk_commands():
             else:
                 try:
                     forwarded = handle_vk_forward_command(msg, forward_expr)
-                except Exception as e:
-                    print(f"⚠️ Ошибка пересылки ВК->ТГ: {e}", flush=True)
+                except Exception:
                     forwarded = False
-                if forwarded:
-                    send_vk_message(peer_id, "✅ Переслано в ТГ.")
-                else:
-                    send_vk_message(peer_id, "⚠️ Нечего пересылать. Ответь на сообщение или добавь текст после команды.")
+                send_vk_message(peer_id, "✅ Переслано в ТГ." if forwarded else "⚠️ Нечего пересылать.")
             continue
 
         if clean_cmd in ["сюда", "автозамена", "привязать"]:
@@ -1659,7 +1485,6 @@ def listen_tg_commands():
                 msg = upd.get("message") or {}
                 if msg.get("from", {}).get("is_bot"):
                     continue
-                # Пропускаем очень старые апдейты (например, после долгого простоя)
                 msg_ts = msg.get("date")
                 if msg_ts and (time.time() - msg_ts) > 300:
                     continue
@@ -1668,7 +1493,6 @@ def listen_tg_commands():
                 text = (msg.get("text") or "").strip().lower()
                 if not chat_id or not text:
                     continue
-
                 clean_cmd = text.lstrip("/!.")
                 if clean_cmd.startswith("@"):
                     parts = clean_cmd.split()
