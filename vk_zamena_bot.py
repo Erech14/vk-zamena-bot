@@ -3,6 +3,7 @@ import time
 import json
 import os
 import re
+import hashlib
 import threading
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -26,6 +27,8 @@ TG_CHAT_ID = os.getenv("TG_CHAT_ID")
 TG_ADMIN_IDS = [int(x) for x in os.getenv("TG_ADMIN_IDS", "").split(",") if x.strip().isdigit()]
 TG_API = f"https://api.telegram.org/bot{TG_TOKEN}" if TG_TOKEN else None
 
+VK_ADMIN_IDS = [int(x) for x in os.getenv("VK_ADMIN_IDS", "").split(",") if x.strip().isdigit()]
+
 DATA_DIR = os.getenv("DATA_DIR", "/app/data" if os.path.exists("/app/data") else ".")
 os.makedirs(DATA_DIR, exist_ok=True)
 
@@ -33,14 +36,18 @@ BASE_HOST = "https://giseo.rkomi.ru"
 STATE_FILE = os.path.join(DATA_DIR, "seen_announcements.json")
 CHAT_FILE = os.path.join(DATA_DIR, "target_chat.txt")
 TG_CHAT_FILE = os.path.join(DATA_DIR, "tg_chat.txt")
+PIN_FILE = os.path.join(DATA_DIR, "pinned_announcement.json")
+SCHED_STATE_FILE = os.path.join(DATA_DIR, "scheduler_state.json")
+
 CHECK_INTERVAL = 60
 START_TIME = time.time()
 LAST_CHECK_STR = "ещё не было"
 
 MSK_TZ = ZoneInfo("Europe/Moscow")
-PIN_FILE = os.path.join(DATA_DIR, "pinned_announcement.txt")
 AUTO_DZ_TIME = (17, 0)
 AUTO_UNPIN_TIME = (9, 0)
+
+FILE_LOCK = threading.RLock()
 
 vk_session = vk_api.VkApi(token=VK_TOKEN)
 vk = vk_session.get_api()
@@ -51,48 +58,73 @@ NS_HEADERS = {
     "Accept": "application/json"
 }
 
+BOT_COMMANDS = {
+    "сюда", "автозамена", "привязать",
+    "замена", "замены", "замена сегодня", "замена на сегодня", "расписание", "актуальная замена",
+    "дз", "домашка", "дз на завтра", "дз завтра", "домашка на завтра",
+    "дз сегодня", "дз на сегодня", "домашка сегодня",
+    "проверить", "обнови", "обновить",
+    "звонки", "расписание звонков",
+    "статус", "пинг", "ping",
+    "помощь", "команды", "help"
+}
+
 def ns_get(url, timeout=30):
     return requests.get(url, headers=NS_HEADERS, timeout=timeout)
 
-# ---------- ВК ----------
+def atomic_write(path, content):
+    with FILE_LOCK:
+        tmp = f"{path}.tmp.{threading.get_ident()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, path)
+
+def split_text(text, limit):
+    text = text or ""
+    if len(text) <= limit:
+        return [text]
+    chunks = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        chunks.append(text[:cut].rstrip())
+        text = text[cut:].lstrip("\n")
+    if text:
+        chunks.append(text)
+    return chunks or [""]
+
+def safe_filename(name):
+    name = re.sub(r'[\\/:*?"<>|]+', '_', name or "file")
+    name = name.replace("..", "_").strip() or "file"
+    return name[:180]
+
+# ---------- Файлы состояния ----------
 def get_target_peer_id():
-    if os.path.exists(CHAT_FILE):
-        try:
-            with open(CHAT_FILE, "r", encoding="utf-8") as f:
-                val = f.read().strip()
-                if val.isdigit():
-                    return int(val)
-        except Exception:
-            pass
+    with FILE_LOCK:
+        if os.path.exists(CHAT_FILE):
+            try:
+                with open(CHAT_FILE, "r", encoding="utf-8") as f:
+                    val = f.read().strip()
+                    if val.lstrip("-").isdigit():
+                        return int(val)
+            except Exception:
+                pass
     return DEFAULT_PEER_ID
 
 def set_target_peer_id(peer_id):
-    with open(CHAT_FILE, "w", encoding="utf-8") as f:
-        f.write(str(peer_id))
+    atomic_write(CHAT_FILE, str(peer_id))
 
-def load_seen():
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                return set(json.load(f))
-        except Exception:
-            pass
-    return set()
-
-def save_seen(seen_set):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(list(seen_set), f, ensure_ascii=False)
-
-# ---------- ТГ ----------
 def get_tg_chat_id():
-    if os.path.exists(TG_CHAT_FILE):
-        try:
-            with open(TG_CHAT_FILE, "r", encoding="utf-8") as f:
-                val = f.read().strip()
-                if val:
-                    return int(val)
-        except Exception:
-            pass
+    with FILE_LOCK:
+        if os.path.exists(TG_CHAT_FILE):
+            try:
+                with open(TG_CHAT_FILE, "r", encoding="utf-8") as f:
+                    val = f.read().strip()
+                    if val.lstrip("-").isdigit():
+                        return int(val)
+            except Exception:
+                pass
     if TG_CHAT_ID:
         try:
             return int(TG_CHAT_ID)
@@ -101,30 +133,101 @@ def get_tg_chat_id():
     return None
 
 def set_tg_chat_id(chat_id):
-    with open(TG_CHAT_FILE, "w", encoding="utf-8") as f:
-        f.write(str(chat_id))
+    atomic_write(TG_CHAT_FILE, str(chat_id))
 
+def load_seen():
+    with FILE_LOCK:
+        if os.path.exists(STATE_FILE):
+            try:
+                with open(STATE_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return {str(k): str(v) for k, v in data.items()}, False
+                if isinstance(data, list):
+                    return {str(k): "" for k in data}, True
+            except Exception:
+                pass
+    return {}, False
+
+def save_seen(seen_dict):
+    atomic_write(STATE_FILE, json.dumps(seen_dict, ensure_ascii=False))
+
+def load_pinned_info():
+    with FILE_LOCK:
+        if os.path.exists(PIN_FILE):
+            try:
+                with open(PIN_FILE, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+    return {}
+
+def update_pin_state(vk_peer=None, vk_msg=None, tg_chat=None, tg_msg=None):
+    with FILE_LOCK:
+        info = {}
+        if os.path.exists(PIN_FILE):
+            try:
+                with open(PIN_FILE, "r", encoding="utf-8") as f:
+                    info = json.load(f)
+            except Exception:
+                info = {}
+        info["date"] = datetime.now(MSK_TZ).strftime("%Y-%m-%d")
+        if vk_peer is not None:
+            info["vk_peer_id"] = vk_peer
+        if vk_msg is not None:
+            info["vk_msg_id"] = vk_msg
+        if tg_chat is not None:
+            info["tg_chat_id"] = tg_chat
+        if tg_msg is not None:
+            info["tg_msg_id"] = tg_msg
+        atomic_write(PIN_FILE, json.dumps(info, ensure_ascii=False))
+
+def clear_pinned_info():
+    with FILE_LOCK:
+        if os.path.exists(PIN_FILE):
+            try:
+                os.remove(PIN_FILE)
+            except Exception:
+                pass
+
+def load_sched_state():
+    with FILE_LOCK:
+        if os.path.exists(SCHED_STATE_FILE):
+            try:
+                with open(SCHED_STATE_FILE, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+    return {}
+
+def save_sched_state(state):
+    atomic_write(SCHED_STATE_FILE, json.dumps(state, ensure_ascii=False))
+
+# ---------- Telegram ----------
 def tg_send_text(text, chat_id=None):
     cid = chat_id or get_tg_chat_id()
     if not TG_API or not cid:
         return None
-    try:
-        resp = requests.post(
-            f"{TG_API}/sendMessage",
-            json={"chat_id": cid, "text": text[:4096], "disable_web_page_preview": True},
-            timeout=30
-        )
-        return resp.json()
-    except Exception as e:
-        print(f"⚠️ Ошибка отправки в ТГ: {e}", flush=True)
-        return None
+    first_id = None
+    for chunk in split_text(text, 4096):
+        try:
+            resp = requests.post(
+                f"{TG_API}/sendMessage",
+                json={"chat_id": cid, "text": chunk, "disable_web_page_preview": True},
+                timeout=30
+            ).json()
+            if resp.get("ok") and first_id is None:
+                first_id = resp.get("result", {}).get("message_id")
+        except Exception as e:
+            print(f"⚠️ Ошибка отправки в ТГ: {e}", flush=True)
+    return first_id
 
 def tg_send_file(file_bytes, filename, caption=None, chat_id=None):
     cid = chat_id or get_tg_chat_id()
     if not TG_API or not cid:
         return None
     try:
-        files = {"document": (filename, file_bytes)}
+        files = {"document": (safe_filename(filename), file_bytes)}
         data = {"chat_id": cid}
         if caption:
             data["caption"] = caption[:1024]
@@ -134,7 +237,74 @@ def tg_send_file(file_bytes, filename, caption=None, chat_id=None):
         print(f"⚠️ Ошибка отправки файла в ТГ: {e}", flush=True)
         return None
 
-# ---------- Общие функции ----------
+def tg_pin_message(chat_id, message_id):
+    if not TG_API or not chat_id or not message_id:
+        return
+    try:
+        requests.post(
+            f"{TG_API}/pinChatMessage",
+            json={"chat_id": chat_id, "message_id": message_id, "disable_notification": True},
+            timeout=30
+        )
+    except Exception as e:
+        print(f"⚠️ Не удалось закрепить в ТГ: {e}", flush=True)
+
+def tg_unpin_message(chat_id, message_id=None):
+    if not TG_API or not chat_id:
+        return
+    try:
+        payload = {"chat_id": chat_id}
+        if message_id:
+            payload["message_id"] = message_id
+        requests.post(f"{TG_API}/unpinChatMessage", json=payload, timeout=30)
+    except Exception as e:
+        print(f"⚠️ Не удалось открепить в ТГ: {e}", flush=True)
+
+# ---------- ВК ----------
+def send_vk_message(peer_id, text, attachments=None):
+    first_id = None
+    for idx, chunk in enumerate(split_text(text, 4000)):
+        try:
+            resp = vk.messages.send(
+                peer_id=peer_id,
+                message=chunk,
+                attachment=",".join(attachments) if attachments and idx == 0 else None,
+                random_id=get_random_id()
+            )
+            if first_id is None:
+                first_id = resp if isinstance(resp, int) else resp.get("message_id")
+        except Exception as e:
+            print(f"⚠️ Ошибка отправки в ВК: {e}", flush=True)
+    return first_id
+
+def send_and_pin_vk_message(peer_id, text, attachments=None):
+    msg_id = send_vk_message(peer_id, text, attachments=attachments)
+    if msg_id:
+        try:
+            vk.messages.pin(peer_id=peer_id, message_id=msg_id)
+        except Exception as e:
+            print(f"⚠️ Не удалось закрепить в ВК: {e}", flush=True)
+    return msg_id
+
+def upload_bytes_to_vk(peer_id, file_bytes, filename):
+    filename = safe_filename(filename)
+    ext = filename.lower()
+    if ext.endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp")):
+        upload_url = vk.photos.getMessagesUploadServer(peer_id=peer_id)["upload_url"]
+        resp = requests.post(upload_url, files={"photo": (filename, file_bytes)}, timeout=60).json()
+        saved = vk.photos.saveMessagesPhoto(
+            photo=resp["photo"],
+            server=resp["server"],
+            hash=resp["hash"]
+        )[0]
+        return f"photo{saved['owner_id']}_{saved['id']}"
+    else:
+        upload_url = vk.docs.getMessagesUploadServer(type="doc", peer_id=peer_id)["upload_url"]
+        resp = requests.post(upload_url, files={"file": (filename, file_bytes)}, timeout=60).json()
+        saved = vk.docs.save(file=resp["file"], title=filename)["doc"]
+        return f"doc{saved['owner_id']}_{saved['id']}"
+
+# ---------- Парсинг замен ----------
 def extract_class_10_from_docx(file_bytes):
     doc = Document(BytesIO(file_bytes))
     results = []
@@ -158,71 +328,23 @@ def extract_day_phrase(title):
     m = re.search(r'(на\s+[а-яё]+\s*[\d.]*)', title, flags=re.IGNORECASE)
     return m.group(1).strip() if m else title
 
-def upload_bytes_to_vk(peer_id, file_bytes, filename):
-    ext = filename.lower()
-    if ext.endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp")):
-        upload_url = vk.photos.getMessagesUploadServer(peer_id=peer_id)["upload_url"]
-        resp = requests.post(upload_url, files={"photo": (filename, file_bytes)}).json()
-        saved = vk.photos.saveMessagesPhoto(
-            photo=resp["photo"],
-            server=resp["server"],
-            hash=resp["hash"]
-        )[0]
-        return f"photo{saved['owner_id']}_{saved['id']}"
-    else:
-        upload_url = vk.docs.getMessagesUploadServer(type="doc", peer_id=peer_id)["upload_url"]
-        resp = requests.post(upload_url, files={"file": (filename, file_bytes)}).json()
-        saved = vk.docs.save(file=resp["file"], title=filename)["doc"]
-        return f"doc{saved['owner_id']}_{saved['id']}"
+def is_replacement_ann(ann):
+    title = (ann.get("title") or "").lower()
+    return "замен" in title or "расписан" in title
 
-def send_vk_message(peer_id, text, attachments=None):
-    vk.messages.send(
-        peer_id=peer_id,
-        message=text[:4000],
-        attachment=",".join(attachments) if attachments else None,
-        random_id=get_random_id()
-    )
+def compute_ann_signature(ann, file_bytes=None):
+    parts = [
+        str(ann.get("announcementId", "")),
+        str(ann.get("title", "")),
+        str((ann.get("author") or {}).get("name", ""))
+    ]
+    for att in ann.get("attachments") or []:
+        parts.append(f"{att.get('attachmentId')}:{att.get('fileName')}")
+    if file_bytes is not None:
+        parts.append(hashlib.sha256(file_bytes).hexdigest())
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
-def save_pinned_info(peer_id, cmid):
-    with open(PIN_FILE, "w", encoding="utf-8") as f:
-        json.dump({"peer_id": peer_id, "cmid": cmid, "date": datetime.now(MSK_TZ).strftime("%Y-%m-%d")}, f)
-
-def load_pinned_info():
-    if os.path.exists(PIN_FILE):
-        try:
-            with open(PIN_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return None
-
-def clear_pinned_info():
-    if os.path.exists(PIN_FILE):
-        try:
-            os.remove(PIN_FILE)
-        except Exception:
-            pass
-
-def send_and_pin_vk_message(peer_id, text, attachments=None):
-    resp = vk.messages.send(
-        peer_id=peer_id,
-        message=text[:4000],
-        attachment=",".join(attachments) if attachments else None,
-        random_id=get_random_id()
-    )
-    try:
-        msg_id = resp if isinstance(resp, int) else resp.get("message_id")
-    except Exception:
-        msg_id = None
-
-    if msg_id:
-        try:
-            vk.messages.pin(peer_id=peer_id, message_id=msg_id)
-        except Exception as e:
-            print(f"⚠️ Не удалось закрепить сообщение: {e}", flush=True)
-    return msg_id
-
-def build_ann_text(ann, prefix="🔔"):
+def build_ann_text(ann, prefix="🔔", preloaded_bytes=None):
     title = (ann.get("title") or "Замена уроков").strip()
     author_name = ann.get("author", {}).get("name", "Администрация")
     attachments = ann.get("attachments") or []
@@ -236,10 +358,16 @@ def build_ann_text(ann, prefix="🔔"):
         file_name = att.get("fileName") or "zamena.docx"
         dl_url = f"{BASE_HOST}/api/mobile/attachments/{att_id}"
         try:
-            dl_resp = ns_get(dl_url, timeout=30)
-            if dl_resp.status_code == 200:
+            if preloaded_bytes is not None:
+                content = preloaded_bytes
+                ok = True
+            else:
+                dl_resp = ns_get(dl_url, timeout=30)
+                ok = dl_resp.status_code == 200
+                content = dl_resp.content if ok else b""
+            if ok:
                 if file_name.lower().endswith(".docx"):
-                    parsed_lessons = extract_class_10_from_docx(dl_resp.content)
+                    parsed_lessons = extract_class_10_from_docx(content)
             else:
                 download_failed = True
         except Exception as e:
@@ -255,19 +383,35 @@ def build_ann_text(ann, prefix="🔔"):
     else:
         return f"{prefix} {title}\n👤 {author_name}\n\n✅ Замены {day_phrase} для 10/10а класса нету."
 
-def process_and_send_ann(ann, peer_id=None, prefix="🔔", pin=False, to_tg=True):
-    msg_text = build_ann_text(ann, prefix=prefix)
-    target = peer_id if peer_id is not None else get_target_peer_id()
-
+def send_ann_to_vk(ann, peer_id, prefix="🔔", pin=False, preloaded_bytes=None):
+    msg_text = build_ann_text(ann, prefix=prefix, preloaded_bytes=preloaded_bytes)
     if pin:
-        msg_id = send_and_pin_vk_message(target, msg_text)
+        msg_id = send_and_pin_vk_message(peer_id, msg_text)
         if msg_id:
-            save_pinned_info(target, msg_id)
+            update_pin_state(vk_peer=peer_id, vk_msg=msg_id)
     else:
-        send_vk_message(target, msg_text)
+        msg_id = send_vk_message(peer_id, msg_text)
+    return msg_id
 
+def send_ann_to_tg(ann, chat_id=None, prefix="🔔", pin=False, preloaded_bytes=None):
+    cid = chat_id or get_tg_chat_id()
+    if not (TG_API and cid):
+        return None
+    msg_text = build_ann_text(ann, prefix=prefix, preloaded_bytes=preloaded_bytes)
+    msg_id = tg_send_text(msg_text, chat_id=cid)
+    if pin and msg_id:
+        old = load_pinned_info()
+        if old.get("tg_msg_id") and old.get("tg_msg_id") != msg_id and old.get("tg_chat_id") == cid:
+            tg_unpin_message(cid, old.get("tg_msg_id"))
+        tg_pin_message(cid, msg_id)
+        update_pin_state(tg_chat=cid, tg_msg=msg_id)
+    return msg_id
+
+def process_and_send_ann(ann, peer_id=None, prefix="🔔", pin=False, to_tg=True, preloaded_bytes=None):
+    target_vk = peer_id if peer_id is not None else get_target_peer_id()
+    send_ann_to_vk(ann, target_vk, prefix=prefix, pin=pin, preloaded_bytes=preloaded_bytes)
     if to_tg and TG_API and get_tg_chat_id():
-        tg_send_text(msg_text)
+        send_ann_to_tg(ann, get_tg_chat_id(), prefix=prefix, pin=pin, preloaded_bytes=preloaded_bytes)
 
 def fetch_sorted_announcements():
     url = f"{BASE_HOST}/api/mobile/announcements?studentId={STUDENT_ID}&lng=ru&appVersion=2.0.6"
@@ -277,14 +421,35 @@ def fetch_sorted_announcements():
 
 def check_new_announcements(force_notify_peer=None):
     global LAST_CHECK_STR
-    seen = load_seen()
+    seen, is_legacy = load_seen()
     announcements = fetch_sorted_announcements()
     LAST_CHECK_STR = datetime.now(MSK_TZ).strftime("%d.%m %H:%M:%S")
     target_peer = get_target_peer_id()
 
+    if is_legacy:
+        for ann in announcements:
+            ann_id = str(ann.get("announcementId"))
+            preloaded = None
+            atts = ann.get("attachments") or []
+            if is_replacement_ann(ann) and atts:
+                att_id = atts[0].get("attachmentId")
+                fname = (atts[0].get("fileName") or "").lower()
+                if att_id and fname.endswith(".docx"):
+                    try:
+                        dl = ns_get(f"{BASE_HOST}/api/mobile/attachments/{att_id}", timeout=30)
+                        if dl.status_code == 200:
+                            preloaded = dl.content
+                    except Exception:
+                        pass
+            seen[ann_id] = compute_ann_signature(ann, preloaded)
+        save_seen(seen)
+        print("✅ Миграция seen_announcements.json на хеши выполнена.", flush=True)
+        return False
+
     if not seen and announcements:
         for ann in announcements:
-            seen.add(str(ann.get("announcementId")))
+            ann_id = str(ann.get("announcementId"))
+            seen[ann_id] = compute_ann_signature(ann)
         save_seen(seen)
         print(f"✅ Запомнил {len(seen)} текущих объявлений. Автоотправка в чат {target_peer}.", flush=True)
         return False
@@ -293,21 +458,42 @@ def check_new_announcements(force_notify_peer=None):
     for ann in reversed(announcements):
         ann_id = str(ann.get("announcementId"))
         title = ann.get("title") or ""
-        if ann_id in seen:
-            continue
+        preloaded = None
+        atts = ann.get("attachments") or []
+        if is_replacement_ann(ann) and atts:
+            att_id = atts[0].get("attachmentId")
+            fname = (atts[0].get("fileName") or "").lower()
+            if att_id and fname.endswith(".docx"):
+                try:
+                    dl = ns_get(f"{BASE_HOST}/api/mobile/attachments/{att_id}", timeout=30)
+                    if dl.status_code == 200:
+                        preloaded = dl.content
+                except Exception:
+                    pass
 
-        seen.add(ann_id)
-        save_seen(seen)
+        sig = compute_ann_signature(ann, preloaded)
+        prev_sig = seen.get(ann_id)
 
-        if any(w in title.lower() for w in ["замен", "расписан"]):
-            found_new = True
-            print(f"📢 Вышла новая замена: {title} -> отправляю в ВК и ТГ", flush=True)
-            process_and_send_ann(ann, peer_id=None, prefix="🚨 Вышла новая замена!", pin=True, to_tg=True)
+        if prev_sig is None:
+            seen[ann_id] = sig
+            save_seen(seen)
+            if is_replacement_ann(ann):
+                found_new = True
+                print(f"📢 Новая замена: {title} -> ВК и ТГ", flush=True)
+                process_and_send_ann(ann, peer_id=None, prefix="🚨 Вышла новая замена!", pin=True, to_tg=True, preloaded_bytes=preloaded)
+        elif prev_sig != sig:
+            seen[ann_id] = sig
+            save_seen(seen)
+            if is_replacement_ann(ann):
+                found_new = True
+                print(f"🔄 Замена обновлена: {title} -> ВК и ТГ", flush=True)
+                process_and_send_ann(ann, peer_id=None, prefix="🔄 Замена обновлена!", pin=True, to_tg=True, preloaded_bytes=preloaded)
 
     if force_notify_peer and not found_new:
         send_vk_message(force_notify_peer, "✅ Новых замен в NetSchool пока нет.")
     return found_new
 
+# ---------- ДЗ ----------
 def get_assignment_attachments(assignment_id):
     endpoints = [
         f"{BASE_HOST}/api/mobile/assignments/{assignment_id}/attachments?studentId={STUDENT_ID}&lng=ru&appVersion=2.0.6",
@@ -326,7 +512,7 @@ def get_assignment_attachments(assignment_id):
                     if att_id:
                         dl = ns_get(f"{BASE_HOST}/api/mobile/attachments/{att_id}", timeout=30)
                         if dl.status_code == 200:
-                            files_data.append((fname, dl.content))
+                            files_data.append((safe_filename(fname), dl.content))
                 if files_data:
                     break
         except Exception as e:
@@ -468,6 +654,108 @@ def parse_date_arg(text):
         return None
     return None
 
+# ---------- Проверка 3 уроков ----------
+def count_lessons_from_text(text):
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    if not lines:
+        return 0
+    nums = [l for l in lines if re.match(r'^\d+[\s.)-]', l)]
+    if nums:
+        return len(nums)
+    if re.search(r'\b3\s*урок', text or "", flags=re.IGNORECASE):
+        return 3
+    return len([l for l in lines if not l.startswith("📚")])
+
+def is_three_lessons_today():
+    try:
+        announcements = fetch_sorted_announcements()
+        for ann in announcements:
+            if not is_replacement_ann(ann):
+                continue
+            atts = ann.get("attachments") or []
+            parsed = ""
+            if atts:
+                att_id = atts[0].get("attachmentId")
+                fname = (atts[0].get("fileName") or "").lower()
+                if att_id and fname.endswith(".docx"):
+                    dl = ns_get(f"{BASE_HOST}/api/mobile/attachments/{att_id}", timeout=30)
+                    if dl.status_code == 200:
+                        parsed = extract_class_10_from_docx(dl.content)
+            if parsed:
+                return count_lessons_from_text(parsed) == 3
+            break
+    except Exception as e:
+        print(f"⚠️ Ошибка проверки замен на 3 урока: {e}", flush=True)
+
+    try:
+        today = datetime.now(MSK_TZ).strftime("%Y-%m-%d")
+        cm_url = f"{BASE_HOST}/api/mobile/classmeetings?studentIds={STUDENT_ID}&startDate={today}&endDate={today}&lng=ru&appVersion=2.0.6"
+        cm_resp = ns_get(cm_url, timeout=30)
+        if cm_resp.status_code == 200:
+            return len(cm_resp.json()) == 3
+    except Exception as e:
+        print(f"⚠️ Ошибка проверки расписания: {e}", flush=True)
+    return False
+
+# ---------- Пересылка ВК -> ТГ ----------
+def forward_vk_to_tg(msg):
+    if not (TG_API and get_tg_chat_id()):
+        return
+    from_id = msg.get("from_id")
+    if from_id is None or from_id <= 0:
+        return
+
+    sender = "Пользователь ВК"
+    try:
+        u = vk.users.get(user_ids=from_id)[0]
+        sender = f"{u.get('first_name','')} {u.get('last_name','')}".strip() or sender
+    except Exception:
+        pass
+
+    text = (msg.get("text") or "").strip()
+    atts = msg.get("attachments") or []
+    tg_cid = get_tg_chat_id()
+
+    sent_photo = False
+    for att in atts:
+        if att.get("type") == "photo":
+            sizes = (att.get("photo") or {}).get("sizes") or []
+            if sizes:
+                url = sizes[-1].get("url")
+                if url:
+                    try:
+                        caption = f"💬 Из ВК | {sender}" + (f"\n{text}" if text else "")
+                        requests.post(
+                            f"{TG_API}/sendPhoto",
+                            json={"chat_id": tg_cid, "photo": url, "caption": caption[:1024]},
+                            timeout=30
+                        )
+                        sent_photo = True
+                        text = ""
+                    except Exception:
+                        pass
+
+    extras = []
+    for att in atts:
+        t = att.get("type")
+        if t == "doc":
+            doc = att.get("doc") or {}
+            extras.append(f"📎 {doc.get('title', 'Документ')}")
+        elif t == "audio":
+            extras.append("🎵 Аудио")
+        elif t == "video":
+            extras.append("🎬 Видео")
+        elif t and t != "photo":
+            extras.append(f"📎 {t}")
+
+    if extras:
+        text = (text + "\n" if text else "") + " ".join(extras)
+
+    if text or not sent_photo:
+        if text:
+            tg_send_text(f"💬 Из ВК | {sender}:\n{text}", chat_id=tg_cid)
+
+# ---------- Мониторинг и планировщик ----------
 def background_monitor():
     print("🚀 Фоновый мониторинг NetSchool запущен!", flush=True)
     while True:
@@ -478,42 +766,80 @@ def background_monitor():
         time.sleep(CHECK_INTERVAL)
 
 def scheduler_loop():
-    print("⏰ Планировщик (09:00 открепление / 17:00 ДЗ) запущен!", flush=True)
-    last_unpin_date = None
-    last_dz_date = None
-
+    print("⏰ Планировщик (09:00 открепление / 10:30 3 урока / 11:30 обед / 17:00 ДЗ) запущен!", flush=True)
     while True:
         try:
             now = datetime.now(MSK_TZ)
             today = now.strftime("%Y-%m-%d")
+            state = load_sched_state()
+            changed = False
 
-            if now.hour == AUTO_UNPIN_TIME[0] and now.minute == AUTO_UNPIN_TIME[1] and last_unpin_date != today:
+            # 09:00 МСК — открепляем в обоих мессенджерах
+            if now.hour == 9 and state.get("unpin_date") != today:
                 info = load_pinned_info()
                 if info:
-                    try:
-                        vk.messages.unpin(peer_id=info["peer_id"], message_id=info["cmid"])
-                        print(f"📌 Открепил сообщение {info['cmid']} в чате {info['peer_id']}", flush=True)
-                    except Exception as e:
-                        print(f"⚠️ Не удалось открепить: {e}", flush=True)
+                    if info.get("vk_peer_id") and info.get("vk_msg_id"):
+                        try:
+                            vk.messages.unpin(peer_id=info["vk_peer_id"], message_id=info["vk_msg_id"])
+                            print(f"📌 Открепил ВК {info['vk_msg_id']}", flush=True)
+                        except Exception as e:
+                            print(f"⚠️ Не удалось открепить ВК: {e}", flush=True)
+                    if info.get("tg_chat_id") and info.get("tg_msg_id"):
+                        tg_unpin_message(info["tg_chat_id"], info["tg_msg_id"])
+                        print(f"📌 Открепил ТГ {info['tg_msg_id']}", flush=True)
                     clear_pinned_info()
-                last_unpin_date = today
+                state["unpin_date"] = today
+                changed = True
 
-            if now.hour == AUTO_DZ_TIME[0] and now.minute == AUTO_DZ_TIME[1] and last_dz_date != today:
+            # 10:30 МСК Пн–Пт: если всего 3 урока
+            if now.weekday() < 5 and now.hour == 10 and now.minute >= 30 and state.get("three_lessons_checked") != today:
+                if is_three_lessons_today():
+                    text = "⏰ Сегодня всего 3 урока! Скоро будем кушать — приятного аппетита! 🍽"
+                    send_vk_message(get_target_peer_id(), text)
+                    tg_send_text(text)
+                    print("🍽 Отправил напоминание про 3 урока и приятного аппетита", flush=True)
+                state["three_lessons_checked"] = today
+                changed = True
+
+            # 11:30 МСК Пн–Пт: напоминание про еду
+            if now.weekday() < 5 and now.hour == 11 and now.minute >= 30 and state.get("lunch_date") != today:
+                text = "🍽 Скоро будем кушать! Приятного аппетита!"
+                send_vk_message(get_target_peer_id(), text)
+                tg_send_text(text)
+                state["lunch_date"] = today
+                changed = True
+                print("🍽 Отправил обеденное напоминание", flush=True)
+
+            # 17:00 МСК: авто-ДЗ на завтра в ВК и ТГ
+            if now.hour == 17 and state.get("dz_date") != today:
                 target_peer = get_target_peer_id()
                 try:
-                    tomorrow = datetime.now(MSK_TZ) + timedelta(days=1)
+                    tomorrow = now + timedelta(days=1)
                     fetch_and_send_homework(target_peer, tomorrow, to_tg=True)
                     print(f"📚 Отправил ДЗ на {tomorrow.strftime('%d.%m.%Y')} в ВК и ТГ", flush=True)
                 except Exception as e:
                     print(f"⚠️ Ошибка авто-ДЗ: {e}", flush=True)
-                last_dz_date = today
+                state["dz_date"] = today
+                changed = True
 
+            if changed:
+                save_sched_state(state)
         except Exception as e:
             print(f"⚠️ Ошибка планировщика: {e}", flush=True)
+        time.sleep(20)
 
-        time.sleep(30)
+# ---------- Админ-проверки ----------
+def can_bind_vk(user_id, peer_id):
+    if VK_ADMIN_IDS:
+        return user_id in VK_ADMIN_IDS
+    return (not os.path.exists(CHAT_FILE)) or (peer_id == get_target_peer_id())
 
-# ---------- ВК-команды ----------
+def can_bind_tg(user_id, chat_id):
+    if TG_ADMIN_IDS:
+        return user_id in TG_ADMIN_IDS
+    return (not os.path.exists(TG_CHAT_FILE)) or (chat_id == get_tg_chat_id())
+
+# ---------- ВК-команды + пересылка ВК->ТГ ----------
 def listen_vk_commands():
     group_id = vk.groups.getById()[0]["id"]
     longpoll = VkBotLongPoll(vk_session, group_id)
@@ -525,23 +851,34 @@ def listen_vk_commands():
 
         msg = event.object.message
         peer_id = msg.get("peer_id")
+        from_id = msg.get("from_id")
         raw_text = (msg.get("text") or "").strip().lower()
         clean_cmd = raw_text.lstrip("/!.")
 
+        is_from_bot = (from_id is None or from_id <= 0 or (group_id and from_id == -group_id))
+        is_cmd = (clean_cmd in BOT_COMMANDS) or clean_cmd.startswith("дз ") or clean_cmd.startswith("домашка ")
+
+        # Пересылка ВК -> ТГ (только пользовательские не-командные сообщения)
+        if not is_from_bot and not is_cmd and not raw_text.startswith("/"):
+            try:
+                forward_vk_to_tg(msg)
+            except Exception as e:
+                print(f"⚠️ Ошибка пересылки ВК->ТГ: {e}", flush=True)
+
         if clean_cmd in ["сюда", "автозамена", "привязать"]:
-            set_target_peer_id(peer_id)
-            send_vk_message(peer_id, f"✅ Чат сохранён (ID: {peer_id})! Все новые замены будут автоматически прилетать сюда.")
+            if can_bind_vk(from_id, peer_id):
+                set_target_peer_id(peer_id)
+                send_vk_message(peer_id, f"✅ Чат сохранён (ID: {peer_id})! Все новые замены будут автоматически прилетать сюда.")
+            else:
+                send_vk_message(peer_id, f"⛔ Нет прав на привязку чата. Твой ID: {from_id}. Добавь его в VK_ADMIN_IDS.")
 
         elif clean_cmd in ["замена", "замены", "замена сегодня", "замена на сегодня", "расписание", "актуальная замена"]:
             send_vk_message(peer_id, "⏳ Получаю данные о заменах из NetSchool...")
             try:
                 announcements = fetch_sorted_announcements()
-                target_ann = next(
-                    (a for a in announcements if any(w in (a.get("title") or "").lower() for w in ["замен", "расписан"])),
-                    None
-                )
+                target_ann = next((a for a in announcements if is_replacement_ann(a)), None)
                 if target_ann:
-                    process_and_send_ann(target_ann, peer_id, prefix="📋", to_tg=False)
+                    send_ann_to_vk(target_ann, peer_id, prefix="📋", pin=True)
                 else:
                     send_vk_message(peer_id, "📭 Замен не найдено.")
             except Exception as e:
@@ -608,14 +945,14 @@ def listen_vk_commands():
         elif clean_cmd in ["помощь", "команды", "help"]:
             help_text = (
                 "🤖 Команды бота 10а:\n"
-                "• замена — актуальная замена уроков для 10/10а\n"
-                "• дз — домашнее задание на завтра (списком + файлы)\n"
-                "• дз сегодня — домашнее задание на сегодня\n"
+                "• замена — актуальная замена (с закреплением)\n"
+                "• дз — домашнее задание на завтра\n"
+                "• дз сегодня — ДЗ на сегодня\n"
                 "• дз 17.11.27 — ДЗ на указанную дату\n"
                 "• звонки — расписание звонков\n"
-                "• проверить — принудительно проверить новые замены\n"
+                "• проверить — проверить новые замены\n"
                 "• статус — проверить работу бота\n"
-                "• сюда — привязать чат для автозамен"
+                "• сюда — привязать чат (для админа)"
             )
             send_vk_message(peer_id, help_text)
 
@@ -637,7 +974,10 @@ def listen_tg_commands():
             for upd in resp.get("result", []):
                 offset = upd["update_id"] + 1
                 msg = upd.get("message") or {}
+                if msg.get("from", {}).get("is_bot"):
+                    continue
                 chat_id = (msg.get("chat") or {}).get("id")
+                user_id = (msg.get("from") or {}).get("id")
                 text = (msg.get("text") or "").strip().lower()
                 if not chat_id or not text:
                     continue
@@ -647,21 +987,20 @@ def listen_tg_commands():
                     parts = clean_cmd.split()
                     clean_cmd = " ".join(parts[1:]) if len(parts) > 1 else ""
 
-                if clean_cmd in ["сюда", "привязать"] and (not TG_ADMIN_IDS or msg.get("from", {}).get("id") in TG_ADMIN_IDS):
-                    set_tg_chat_id(chat_id)
-                    tg_send_text(f"✅ Этот Telegram-чат сохранён (ID: {chat_id}).", chat_id=chat_id)
+                if clean_cmd in ["сюда", "привязать"]:
+                    if can_bind_tg(user_id, chat_id):
+                        set_tg_chat_id(chat_id)
+                        tg_send_text(f"✅ Этот Telegram-чат сохранён (ID: {chat_id}).", chat_id=chat_id)
+                    else:
+                        tg_send_text(f"⛔ Нет прав. Твой ID: {user_id}", chat_id=chat_id)
 
                 elif clean_cmd in ["замена", "замены", "расписание", "актуальная замена"]:
                     tg_send_text("⏳ Получаю данные о заменах...", chat_id=chat_id)
                     try:
                         announcements = fetch_sorted_announcements()
-                        target_ann = next(
-                            (a for a in announcements if any(w in (a.get("title") or "").lower() for w in ["замен", "расписан"])),
-                            None
-                        )
+                        target_ann = next((a for a in announcements if is_replacement_ann(a)), None)
                         if target_ann:
-                            msg_txt = build_ann_text(target_ann, prefix="📋")
-                            tg_send_text(msg_txt, chat_id=chat_id)
+                            send_ann_to_tg(target_ann, chat_id=chat_id, prefix="📋", pin=True)
                         else:
                             tg_send_text("📭 Замен не найдено.", chat_id=chat_id)
                     except Exception as e:
@@ -711,7 +1050,7 @@ def listen_tg_commands():
                 elif clean_cmd in ["помощь", "команды", "help"]:
                     help_text = (
                         "🤖 Команды бота 10а:\n"
-                        "• замена — актуальная замена\n"
+                        "• замена — актуальная замена (с закреплением)\n"
                         "• дз — ДЗ на завтра\n"
                         "• дз сегодня — ДЗ на сегодня\n"
                         "• дз 17.11.27 — ДЗ на дату\n"
